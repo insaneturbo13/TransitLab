@@ -572,18 +572,20 @@ public static class FieldScanService
     private sealed record Masters(float[]? Bias, float[]? Dark, float[]? Flat);
 
     /// <summary>EXOTIC's master frames (pre-release writes them into the save folder and the
-    /// lights folder; TransitLab moves the lights-folder copies to _exotic_masters before the
-    /// next run), or none when the frames are already calibrated.</summary>
+    /// lights folder; after a run TransitLab moves the lights-folder copies to _exotic_masters),
+    /// or none when the frames are already calibrated.</summary>
     private static Masters? LoadCalibration(Options opt, FitsHeaderService.FitsHeader firstHdr, string firstPath,
         int w, int h, out string text, out string? error)
     {
         error = null;
-        var dirs = new[] { opt.SaveDir, opt.LightsDir, Path.Combine(opt.LightsDir, "_exotic_masters") }
-            .Where(d => !string.IsNullOrWhiteSpace(d) && Directory.Exists(d)).ToList();
+        // The save folder counts only when TransitLab never kept a run's masters for these lights: ones in it
+        // can be from any earlier run, so they stay unused even if the last run had no calibration frames.
+        var masters = Path.Combine(opt.LightsDir, "_exotic_masters");
+        var dirs = new[] { opt.LightsDir, Directory.Exists(masters) ? masters : opt.SaveDir }.Where(Directory.Exists).ToList();
         foreach (var dir in dirs)
         {
             string? Find(string name) => Directory.GetFiles(dir)
-                .FirstOrDefault(f => string.Equals(Path.GetFileName(f), name, StringComparison.OrdinalIgnoreCase));
+                .FirstOrDefault(f => new[] { name, name + ".fz" }.Contains(Path.GetFileName(f), StringComparer.OrdinalIgnoreCase));
             var bias = Find("MasterBias.fits"); var dark = Find("MasterDark.fits"); var flat = Find("MasterFlat.fits");
             if (bias is null && dark is null && flat is null) continue;
 

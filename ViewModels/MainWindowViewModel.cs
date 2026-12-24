@@ -574,7 +574,9 @@ public partial class MainWindowViewModel : ViewModelBase
     private string?                   _ownTargetPixel;           // Target X,Y as this run was given it
     private string?                   _exoticTargetPixel;        // where EXOTIC finds the target, when not there
     private bool                      _keptOwnTargetPixel;
-    private (string Own, string Run)? _saveDirs;                 // the user's Save Plots folder and the run's own, which ob.SaveDir holds for now
+    private List<string>              _readyMasters = [];        // master frames this run took ready-made from a calibration folder
+    // the user's Save Plots folder and the run's own, which ob.SaveDir holds for now
+    private (string Own, string Run)? _saveDirs;
     private bool                      _runStarted;               // from the click on: it takes a moment until EXOTIC itself runs
 
     private AppConfig _cfg;
@@ -2071,6 +2073,9 @@ public partial class MainWindowViewModel : ViewModelBase
     // Darks folder as a calibration input is left alone.
     // Also run when a run ends (2.10.4): EXOTIC writes a fresh master during each run, and a copy
     // left behind showed up in the Image Analysis frame list as if it were a light frame.
+    // Field Scan calibrates with the masters in _exotic_masters, so these are always one run's: the
+    // set of a run that succeeded replaces the previous one's, which moves on to "earlier runs". A run
+    // without flats must not leave the previous run's flat there, and a cancelled run must leave them all.
     private (FieldScanService.Options? Options, string? Error) BuildFieldScanOptions()
     {
         var ob = Observation;
@@ -2082,21 +2087,38 @@ public partial class MainWindowViewModel : ViewModelBase
         return (new FieldScanService.Options(ob.FitsDir, ob.SaveDir, FrameAnalysis.GetExcludedPaths(), ra, dec), null);
     }
 
-    private static void QuarantineCalibrationMasters(string fitsDir)
+    /// <param name="succeeded">How the run ended; null before one, when masters among the lights are newer
+    /// than any kept ones.</param>
+    /// <param name="readyMade">Masters EXOTIC found in a calibration folder and used as they are: it
+    /// doesn't copy these.</param>
+    private static void QuarantineCalibrationMasters(string fitsDir, bool? succeeded, params string[] readyMade)
     {
-        try
+        IEnumerable<string> Masters(string dir) => Directory.Exists(dir)
+            ? Directory.GetFiles(dir).Where(f => FrameAnalysisViewModel.IsExoticMasterName(Path.GetFileName(f))) : [];
+        void MoveMasters(string from, string to)
         {
-            if (string.IsNullOrWhiteSpace(fitsDir) || !Directory.Exists(fitsDir)) return;
-            string? quarantine = null;
-            foreach (var file in Directory.EnumerateFiles(fitsDir))
+            foreach (var file in Masters(from).Except(readyMade.Select(Path.GetFullPath), StringComparer.OrdinalIgnoreCase))
             {
                 var name = Path.GetFileName(file);
-                if (!FrameAnalysisViewModel.IsExoticMasterName(name)) continue;
-                quarantine ??= Directory.CreateDirectory(Path.Combine(fitsDir, "_exotic_masters")).FullName;
-                var dst = Path.Combine(quarantine, name);
-                if (File.Exists(dst)) File.Delete(dst);
-                File.Move(file, dst);
-                SessionLogService.Write($"[Run] Moved a stray calibration master out of the lights folder so EXOTIC won't read it as a science frame: {name} -> _exotic_masters\\");
+                Directory.CreateDirectory(to);
+                File.Move(file, Path.Combine(to, name), overwrite: true);
+                SessionLogService.Write($"[Run] Moved a calibration master: {file} -> {to}");
+            }
+        }
+        try
+        {
+            if (string.IsNullOrWhiteSpace(fitsDir)) return;
+            var quarantine = Path.GetFullPath(Path.Combine(fitsDir, "_exotic_masters"));
+            var earlier    = Path.Combine(quarantine, "earlier runs");
+            if (!(succeeded ?? Masters(fitsDir).Any())) { MoveMasters(fitsDir, earlier); return; }
+
+            MoveMasters(quarantine, earlier);
+            MoveMasters(fitsDir, quarantine);
+            foreach (var file in readyMade)
+            {
+                var kept = Path.Combine(quarantine, Path.GetFileName(file));
+                Directory.CreateDirectory(quarantine);
+                if (!File.Exists(kept)) File.Copy(file, kept);
             }
         }
         catch (Exception ex)
@@ -2111,7 +2133,9 @@ public partial class MainWindowViewModel : ViewModelBase
         _exoticCts = new CancellationTokenSource();
 
         // Keep EXOTIC-written calibration masters from being re-read as science frames (see helper).
-        QuarantineCalibrationMasters(Observation.FitsDir);
+        // A re-fit of a report reads no frames and writes no masters.
+        var fitsDir = mode == "-pre" ? "" : Observation.FitsDir;
+        QuarantineCalibrationMasters(fitsDir, succeeded: null);
 
         // If the caller already resolved the runtime (e.g. SaveAndRunAsync, so the EXOTIC
         // version used for the Results-folder name is guaranteed to be the same one that
@@ -2207,6 +2231,7 @@ public partial class MainWindowViewModel : ViewModelBase
         _ownTargetPixel             = null;
         _exoticTargetPixel          = null;
         _keptOwnTargetPixel         = false;
+        _readyMasters               = [];
         var prerelease = ExoticRuntimeService.HasPrereleaseFeatures(runtime.Version);
         var succeeded  = false;
         var secondTry  = false;
@@ -2346,7 +2371,8 @@ public partial class MainWindowViewModel : ViewModelBase
         finally
         {
             var runTime = StopRunTimer();
-            QuarantineCalibrationMasters(Observation.FitsDir);
+            // (EXOTIC 4.3.1 writes no masters, and the ones of a run on staged raw frames don't fit the lights.)
+            QuarantineCalibrationMasters(fitsDir, succeeded && prerelease && _exoticDebayerPlan is null, [.. _readyMasters]);
             AppendLog($"\n⏱  Run time: {FormatElapsed(runTime)}\n");
             SessionLogService.Write($"[Run] Run time: {FormatElapsed(runTime)}");
             _exoticProcess   = null;
@@ -2561,6 +2587,7 @@ public partial class MainWindowViewModel : ViewModelBase
                 var line = buf.ToString();
                 CheckExoticTargetPixel(line);
                 if (Regex.Match(line, @"Using existing master \w+ from (.+\.fits(?:\.fz)?); ", RegexOptions.IgnoreCase) is { Success: true } master)
+                    _readyMasters.Add(master.Groups[1].Value);
                 CheckLdtkCorruption(line);
                 AppendLog(line);
                 buf.Clear();
