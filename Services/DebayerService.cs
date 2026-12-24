@@ -21,6 +21,19 @@ public static class DebayerService
 
     private static readonly string[] FitsExtensions = [".fits", ".fit", ".fts", ".fz"];
 
+    /// <summary>True when EXOTIC would take calibration frames from here: a folder with at least one FITS
+    /// file, or, with the 4.3.2 pre-release, a single FITS file such as a ready-made master.</summary>
+    public static bool HasCalibrationFrames(string? path, bool prerelease)
+    {
+        static bool IsFits(string f) => FitsExtensions.Append(".fits.gz").Append(".fit.gz").Any(e => f.EndsWith(e, StringComparison.OrdinalIgnoreCase));
+        try
+        {
+            return !string.IsNullOrWhiteSpace(path) &&
+                   (Directory.Exists(path) ? Directory.EnumerateFiles(path).Any(IsFits) : prerelease && IsFits(path) && File.Exists(path));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
     // ── Fast, Python-free detection — checks one representative file ──────────
     public static DetectResult Detect(string dir)
     {

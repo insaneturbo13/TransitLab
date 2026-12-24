@@ -1132,16 +1132,28 @@ public partial class MainWindowViewModel : ViewModelBase
     /// <summary>Extra fields needed only for a -pre (--prereduced) EXOTIC run, built from an imported AAVSO report.</summary>
     public record PreReducedExtras(
         string PreredFilePath, string FileTimeFormat, string FileUnits, double? Exposure,
-        string? CompStarRa, string? CompStarDec, string? CompStarX, string? CompStarY);
+        string? CompStarRa, string? CompStarDec, string? CompStarX, string? CompStarY,
+        string? Latitude = null, string? Longitude = null, string? Elevation = null);
 
     private JsonObject BuildInits(PreReducedExtras? preReduced = null)
     {
         static JsonNode? N(string s)  => string.IsNullOrWhiteSpace(s) ? null : JsonValue.Create(s);
+        // For the fields that may stay blank: EXOTIC stops to ask about a null, but takes "" as blank.
+        static JsonNode? Blank(string s) => JsonValue.Create(s?.Trim() ?? "");
         // InvariantCulture matters here: without it, double.TryParse uses the OS's current
         // locale, so a normal period-decimal value (e.g. from NEA) can silently fail to parse
         // — or worse, get mis-parsed via the wrong decimal/thousands separator — on a non-US
         // Windows locale, writing JSON null into inits.json with no visible error anywhere.
         static JsonNode? NF(string s) => NumericParseService.TryParse(s, out var d) ? JsonValue.Create(d) : null;
+        // EXOTIC turns down a latitude or longitude without a sign and stops to ask for it again. A
+        // longitude from the form keeps that question: without a sign it could be east or west.
+        static JsonNode? Signed(string s) => NumericParseService.TryParse(s, out var d)
+            ? JsonValue.Create(d.ToString("+0.#########;-0.#########", System.Globalization.CultureInfo.InvariantCulture)) : N(s);
+        static JsonNode? IfSigned(string s) => InitsReader.HasSign(s) ? Signed(s) : N(s);
+
+        // EXOTIC asks for another folder, over and over, when one it is given holds no FITS files.
+        var prerelease = ExoticRuntimeService.HasPrereleaseFeatures(_detectedExoticVersion);
+        JsonNode? Calibration(string dir) => DebayerService.HasCalibrationFrames(dir, prerelease) ? JsonValue.Create(dir) : null;
 
         var et = EquipmentTarget;
         var ob = Observation;
@@ -1154,7 +1166,7 @@ public partial class MainWindowViewModel : ViewModelBase
             ["Host Star Name"]  = N(et.HostStarName),
             ["Orbital Period (days)"]           = NF(et.OrbitalPeriod),
             ["Orbital Period Uncertainty"]      = NF(et.OrbitalPeriodUnc),
-            ["Published Mid-Transit Time (BJD-UTC)"]       = NF(et.MidTransitTime),
+            [InitsReader.LegacyMidTransitTimeKey]          = NF(et.MidTransitTime),   // the one name every EXOTIC reads
             ["Mid-Transit Time Uncertainty"]    = NF(et.MidTransitTimeUnc),
             ["Ratio of Planet to Stellar Radius (Rp/Rs)"]             = NF(et.RpRs),
             ["Ratio of Planet to Stellar Radius (Rp/Rs) Uncertainty"] = NF(et.RpRsUnc),
@@ -1181,20 +1193,29 @@ public partial class MainWindowViewModel : ViewModelBase
             ["Star Proper Motion DEC (mas/yr)"]                       = NF(et.PmDec),
         };
 
+        // A transit time loaded with its time standard goes out with it, whatever its key says:
+        // EXOTIC 4.3.2 converts from a declared standard to BJD_TDB. Without one it looks the exact
+        // value up in the archive. (4.3.1 reads neither key.)
+        if (!string.IsNullOrEmpty(et.MidTransitTimeStandard))
+        {
+            pp["Published Mid-Transit Time Standard"]  = N(et.MidTransitTimeStandard);
+            pp["Published Mid-Transit Time Reference"] = N(et.MidTransitTimeReference);
+        }
+
         var ui = new JsonObject
         {
             ["Directory with FITS files"]  = N(ob.FitsDir),
             ["Directory to Save Plots"]    = N(ob.SaveDir),
-            ["AAVSO Observer Code (blank if none)"]      = N(ob.AavsoCode),
-            ["Secondary Observer Codes (blank if none)"] = N(ob.SecondaryCode),
+            ["AAVSO Observer Code (blank if none)"]      = Blank(ob.AavsoCode),
+            ["Secondary Observer Codes (blank if none)"] = Blank(ob.SecondaryCode),
             ["Observation date"]           = N(ob.ObsDate),
-            ["Obs. Latitude"]              = N(ob.Latitude),
-            ["Obs. Longitude"]             = N(ob.Longitude),
-            ["Obs. Elevation (meters; Note: leave blank if unknown)"] = NF(ob.Elevation),
+            ["Obs. Latitude"]              = Signed(preReduced?.Latitude  ?? ob.Latitude),
+            ["Obs. Longitude"]             = preReduced?.Longitude is { } lon ? Signed(lon) : IfSigned(ob.Longitude),
+            ["Obs. Elevation (meters; Note: leave blank if unknown)"] = NF(preReduced?.Elevation ?? ob.Elevation),
             ["Camera Type (CCD or DSLR)"]  = N(et.CameraType),
             ["Pixel Binning"]              = N(et.Binning),
             ["Filter Name (aavso.org/filters)"] = N(et.Filter),
-            ["Observing Notes"]            = N(et.Notes),
+            ["Observing Notes"]            = Blank(et.Notes),
             ["Plate Solution? (y/n)"]      = JsonValue.Create("n"),
             // Always "n" — matches EXOTIC's own GUI default (an unchecked checkbox). Enabling this
             // triggers EXOTIC's own internal AAVSO VSP/VSX lookup (vsp_query in exotic.py), which on
@@ -1210,9 +1231,9 @@ public partial class MainWindowViewModel : ViewModelBase
             ["Comparison Star(s) X & Y Pixel"] = N(et.CompXY),
             ["Demosaic Format"]            = null,
             ["Demosaic Output"]            = null,
-            ["Directory of Flats"]         = N(ob.FlatsDir),
-            ["Directory of Darks"]         = N(ob.DarksDir),
-            ["Directory of Biases"]        = N(ob.BiasDir),
+            ["Directory of Flats"]         = Calibration(ob.FlatsDir),
+            ["Directory of Darks"]         = Calibration(ob.DarksDir),
+            ["Directory of Biases"]        = Calibration(ob.BiasDir),
         };
 
         // "Debayer color-camera frames with: EXOTIC" — only when the run staged the raw lights
@@ -1231,7 +1252,8 @@ public partial class MainWindowViewModel : ViewModelBase
         {
             ["Filter Minimum Wavelength (nm)"] = NF(et.FilterMin),
             ["Filter Maximum Wavelength (nm)"] = NF(et.FilterMax),
-            ["Pixel Scale (Ex: 5.21 arcsecs/pixel)"] = N(et.PixelScale),
+            ["Pixel Scale (Ex: 5.21 arcsecs/pixel)"] = NumericParseService.TryParse(et.PixelScale, out var scale)
+                ? JsonValue.Create(scale.ToString(System.Globalization.CultureInfo.InvariantCulture)) : N(et.PixelScale),
             ["stellar_variability_only"] = JsonValue.Create(et.StellarVariabilityOnly),
         };
 
@@ -1242,7 +1264,7 @@ public partial class MainWindowViewModel : ViewModelBase
         // is simply never read rather than causing an error the way an unrecognized CLI
         // argument does, writing them unconditionally would already be harmless on Stable —
         // still gated here for consistency with the CLI-flag features and clearer intent.
-        if (_detectedExoticVersion?.StartsWith("4.3.2.dev", StringComparison.OrdinalIgnoreCase) == true)
+        if (prerelease)
         {
             optional["use_ensemble_photometry_rather_than_single_comp"] = JsonValue.Create(_cfg.UseEnsemblePhotometry);
 
@@ -1336,63 +1358,69 @@ public partial class MainWindowViewModel : ViewModelBase
         var pp = d["planetary_parameters"] as JsonObject ?? new JsonObject();
         var op = d["optional_info"]        as JsonObject ?? new JsonObject();
 
-        static string S(JsonNode? n) => n?.GetValue<string?>() ?? "";
-        static string SF(JsonNode? n)
-        {
-            if (n is null) return "";
-            try { return n.GetValue<double>().ToString(); } catch { return ""; }
-        }
-        static bool B(JsonNode? n)
-        {
-            if (n is null) return false;
-            try { return n.GetValue<bool>(); } catch { return false; }
-        }
+        static string S(JsonNode? n)  => InitsReader.Text(n);
+        static string SF(JsonNode? n) => InitsReader.Number(n);
+        static bool   B(JsonNode? n)  => InitsReader.Flag(n);
+        // Another computer's folder stays blank, so that Save & Run asks for one instead of creating it
+        // here. (Colab's "/content/…" looks like one of this computer's on a Mac or Linux.) "N/A" is how
+        // the Colab notebooks write none.
+        static string Folder(JsonNode? n) =>
+            Path.IsPathFullyQualified(S(n)) && (!S(n).StartsWith("/content/") || Directory.Exists("/content")) ? S(n) : "";
+        static string IfAny(JsonNode? n)  => S(n).Equals("N/A", StringComparison.OrdinalIgnoreCase) ? "" : S(n);
+        string PP(params string[] names)  => SF(InitsReader.First(pp, names));
 
         // A run made with "Debayer with EXOTIC" recorded its temporary staged-lights folder,
         // which is deleted after the run — map it back to the folder the user works with.
-        Observation.FitsDir       = ExoticDebayerService.MapStagedPathBack(S(ui["Directory with FITS files"]));
-        Observation.SaveDir       = S(ui["Directory to Save Plots"]);
-        Observation.DarksDir      = S(ui["Directory of Darks"]);
-        Observation.FlatsDir      = S(ui["Directory of Flats"]);
-        Observation.BiasDir       = S(ui["Directory of Biases"]);
-        Observation.AavsoCode     = S(ui["AAVSO Observer Code (blank if none)"]);
-        Observation.SecondaryCode = S(ui["Secondary Observer Codes (blank if none)"]);
+        Observation.FitsDir       = ExoticDebayerService.MapStagedPathBack(Folder(ui["Directory with FITS files"]));
+        Observation.SaveDir       = Folder(ui["Directory to Save Plots"]);
+        Observation.DarksDir      = Folder(ui["Directory of Darks"]);
+        Observation.FlatsDir      = Folder(ui["Directory of Flats"]);
+        Observation.BiasDir       = Folder(ui["Directory of Biases"]);
+        // Where a setting has several names, the later ones are from EXOTIC's own files and its
+        // Colab notebooks.
+        Observation.AavsoCode     = IfAny(InitsReader.First(ui,
+            "AAVSO Observer Code (blank if none)", "AAVSO Observer Code (N/A if none)"));
+        Observation.SecondaryCode = IfAny(InitsReader.First(ui,
+            "Secondary Observer Codes (blank if none)", "Secondary Observer Codes (N/A if none)"));
         Observation.ObsDate       = S(ui["Observation date"]);
-        Observation.Latitude      = SF(ui["Obs. Latitude"]);
-        Observation.Longitude     = SF(ui["Obs. Longitude"]);
-        Observation.Elevation     = SF(ui["Obs. Elevation (meters; Note: leave blank if unknown)"]);
+        Observation.Latitude      = InitsReader.SiteDegrees(ui["Obs. Latitude"]);
+        Observation.Longitude     = InitsReader.SiteDegrees(ui["Obs. Longitude"]);
+        Observation.Elevation     = SF(InitsReader.First(ui,
+            "Obs. Elevation (meters; Note: leave blank if unknown)", "Obs. Elevation (meters)"));
 
-        EquipmentTarget.CameraType  = S(ui["Camera Type (CCD or DSLR)"]);
+        EquipmentTarget.CameraType  = S(ui.FirstOrDefault(setting => setting.Key.StartsWith("Camera Type")).Value);
         EquipmentTarget.Binning     = S(ui["Pixel Binning"]);
-        EquipmentTarget.Filter      = S(ui["Filter Name (aavso.org/filters)"]);
-        EquipmentTarget.Notes       = S(ui["Observing Notes"]);
-        EquipmentTarget.TargetXY    = S(ui["Target Star X & Y Pixel"]);
-        EquipmentTarget.CompXY      = S(ui["Comparison Star(s) X & Y Pixel"]);
-        EquipmentTarget.FilterMin   = SF(op["Filter Minimum Wavelength (nm)"]);
-        EquipmentTarget.FilterMax   = SF(op["Filter Maximum Wavelength (nm)"]);
-        EquipmentTarget.PixelScale  = S(op["Pixel Scale (Ex: 5.21 arcsecs/pixel)"]);
+        EquipmentTarget.SetFilter(S(ui["Filter Name (aavso.org/filters)"]),
+            SF(op["Filter Minimum Wavelength (nm)"]), SF(op["Filter Maximum Wavelength (nm)"]));
+        EquipmentTarget.Notes       = IfAny(ui["Observing Notes"]);
+        EquipmentTarget.PixelScale  = S(InitsReader.First(op,
+            "Pixel Scale (Ex: 5.21 arcsecs/pixel)",
+            "Image Scale (Ex: 5.21 arcsecs/pixel)", "Pixel Scale (arsec/pixel)"));
         EquipmentTarget.StellarVariabilityOnly = B(op["stellar_variability_only"]);
 
         EquipmentTarget.PlanetName       = S(pp["Planet Name"]);
-        EquipmentTarget.TargetRa         = SF(pp["Target Star RA"]);
-        EquipmentTarget.TargetDec        = SF(pp["Target Star Dec"]);
+        EquipmentTarget.TargetRa         = InitsReader.RightAscension(pp["Target Star RA"]);
+        EquipmentTarget.TargetDec        = InitsReader.Declination(pp["Target Star Dec"]);
+        // After the RA: setting a new RA clears the pixel position as belonging to another target.
+        EquipmentTarget.TargetXY         = S(ui["Target Star X & Y Pixel"]);
+        EquipmentTarget.CompXY           = S(ui["Comparison Star(s) X & Y Pixel"]);
         EquipmentTarget.HostStarName     = S(pp["Host Star Name"]);
         EquipmentTarget.OrbitalPeriod    = SF(pp["Orbital Period (days)"]);
         EquipmentTarget.OrbitalPeriodUnc = SF(pp["Orbital Period Uncertainty"]);
-        EquipmentTarget.MidTransitTime   = SF(pp["Published Mid-Transit Time (BJD-UTC)"]);
+        EquipmentTarget.SetMidTransitTime(InitsReader.MidTransitTime(pp));
         EquipmentTarget.MidTransitTimeUnc= SF(pp["Mid-Transit Time Uncertainty"]);
-        EquipmentTarget.RpRs             = SF(pp["Ratio of Planet to Stellar Radius (Rp/Rs)"]);
-        EquipmentTarget.RpRsUnc          = SF(pp["Ratio of Planet to Stellar Radius (Rp/Rs) Uncertainty"]);
-        EquipmentTarget.ARs              = SF(pp["Ratio of Distance to Stellar Radius (a/Rs)"]);
-        EquipmentTarget.ARsUnc           = SF(pp["Ratio of Distance to Stellar Radius (a/Rs) Uncertainty"]);
+        EquipmentTarget.RpRs             = PP("Ratio of Planet to Stellar Radius (Rp/Rs)", "Rp/Rs", "Rp/R*");
+        EquipmentTarget.RpRsUnc          = PP("Ratio of Planet to Stellar Radius (Rp/Rs) Uncertainty", "Rp/Rs Uncertainty", "Rp/R* Uncertainty");
+        EquipmentTarget.ARs              = PP("Ratio of Distance to Stellar Radius (a/Rs)", "a/Rs", "a/R*");
+        EquipmentTarget.ARsUnc           = PP("Ratio of Distance to Stellar Radius (a/Rs) Uncertainty", "a/Rs Uncertainty", "a/R* Uncertainty");
         EquipmentTarget.Inclination      = SF(pp["Orbital Inclination (deg)"]);
-        EquipmentTarget.InclinationUnc   = SF(pp["Orbital Inclination (deg) Uncertainty"]);
-        EquipmentTarget.Eccentricity     = SF(pp["Orbital Eccentricity (0 if null)"]);
+        EquipmentTarget.InclinationUnc   = PP("Orbital Inclination (deg) Uncertainty", "Orbital Inclination (deg) Uncertainity", "Orbital Inclination Uncertainty");
+        EquipmentTarget.Eccentricity     = PP("Orbital Eccentricity (0 if null)", "Orbital Eccentricity");
         EquipmentTarget.ArgPeriastron    = SF(pp["Argument of Periastron (deg)"]);
         EquipmentTarget.Teff             = SF(pp["Star Effective Temperature (K)"]);
         EquipmentTarget.TeffPlus         = SF(pp["Star Effective Temperature (+) Uncertainty"]);
         EquipmentTarget.TeffMinus        = SF(pp["Star Effective Temperature (-) Uncertainty"]);
-        EquipmentTarget.Metallicity      = SF(pp["Star Metallicity ([FE/H])"]);
+        EquipmentTarget.Metallicity      = PP("Star Metallicity ([FE/H])", "Star Metallicity [FE/H]");
         EquipmentTarget.MetallicityPlus  = SF(pp["Star Metallicity (+) Uncertainty"]);
         EquipmentTarget.MetallicityMinus = SF(pp["Star Metallicity (-) Uncertainty"]);
         EquipmentTarget.Logg             = SF(pp["Star Surface Gravity (log(g))"]);
@@ -1886,16 +1914,20 @@ public partial class MainWindowViewModel : ViewModelBase
     }
 
     [RelayCommand]
-    private void LoadRecentSession(SessionRecord? record)
+    private async Task LoadRecentSession(SessionRecord? record)
     {
-        if (record is null || !File.Exists(record.Path)) return;
-        try
+        if (record is not null) await LoadInitsFileAsync(record.Path);
+    }
+
+    private async Task<bool> LoadInitsFileAsync(string path)
+    {
+        try { ApplyInits(InitsReader.Parse(File.ReadAllText(path))); return true; }
+        catch (Exception ex)
         {
-            var json = File.ReadAllText(record.Path);
-            var doc  = JsonNode.Parse(json) as JsonObject ?? new JsonObject();
-            ApplyInits(doc);
+            SessionLogService.Write($"[Inits] ERROR loading {Path.GetFileName(path)}: {ex.Message}");
+            if (ShowErrorFunc is not null) await ShowErrorFunc("Can't Load This File", $"{path}\n\n{ex.Message}");
+            return false;
         }
-        catch (Exception ex) { SessionLogService.Write($"[Session] ERROR loading recent session \"{Path.GetFileName(record.Path)}\": {ex.Message}"); }
     }
 
     // ── EXOTIC run timer (#80) ────────────────────────────────────────────────
@@ -2526,16 +2558,9 @@ public partial class MainWindowViewModel : ViewModelBase
         if (OpenFilePickerFunc is null) return;
         var path = await OpenFilePickerFunc(
             string.IsNullOrEmpty(_cfg.LastInitsDir) ? InitsDefaultPath() : _cfg.LastInitsDir);
-        if (path is null) return;
-        try
-        {
-            var json = File.ReadAllText(path);
-            var doc  = JsonNode.Parse(json) as JsonObject ?? new JsonObject();
-            ApplyInits(doc);
-            _cfg.LastInitsDir = Path.GetDirectoryName(path) ?? _cfg.LastInitsDir;
-            ConfigService.Save(_cfg);
-        }
-        catch (Exception ex) { SessionLogService.Write($"[Inits] ERROR loading {Path.GetFileName(path)}: {ex.Message}"); }
+        if (path is null || !await LoadInitsFileAsync(path)) return;
+        _cfg.LastInitsDir = Path.GetDirectoryName(path) ?? _cfg.LastInitsDir;
+        ConfigService.Save(_cfg);
     }
 
     // ── Import AAVSO Report (-pre / --prereduced) ─────────────────────────────
