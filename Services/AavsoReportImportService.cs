@@ -34,7 +34,8 @@ public static class AavsoReportImportService
 
     private static readonly Regex HeaderLine = new(@"^#([A-Za-z0-9_/\-]+)=(.*)$", RegexOptions.Compiled);
 
-    public static AavsoReportData Parse(string path)
+    /// <summary>A report's "#KEY=value" lines.</summary>
+    public static Dictionary<string, string> ReadHeader(string path)
     {
         var kv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var line in File.ReadLines(path))
@@ -43,6 +44,12 @@ public static class AavsoReportImportService
             var m = HeaderLine.Match(line);
             if (m.Success) kv[m.Groups[1].Value] = m.Groups[2].Value;
         }
+        return kv;
+    }
+
+    public static AavsoReportData Parse(string path)
+    {
+        var kv = ReadHeader(path);
 
         if (!kv.TryGetValue("TYPE", out var type) || !type.Equals("EXOPLANET", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException(

@@ -1022,7 +1022,7 @@ public partial class MainWindowViewModel : ViewModelBase
         // Restore output file paths from the last session's SaveDir so the
         // Upload button is available without needing to re-run EXOTIC.
         if (!string.IsNullOrEmpty(cfg.LastUi.SaveDir) && Directory.Exists(cfg.LastUi.SaveDir))
-            Results.ScanOutputFiles(cfg.LastUi.SaveDir);
+            Results.ScanOutputFiles(ResultsViewModel.LatestReportRun(cfg.LastUi.SaveDir));
     }
 
     public void SaveOnExit()
@@ -1712,7 +1712,7 @@ public partial class MainWindowViewModel : ViewModelBase
                 Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                 {
                     Results.LoadOutputImages(saveDir, EquipmentTarget.StellarVariabilityOnly);
-                    Results.ScanOutputFiles(saveDir);
+                    Results.ScanOutputFiles(saveDir, EquipmentTarget.StellarVariabilityOnly);
                 });
             }
         }
@@ -1764,8 +1764,8 @@ public partial class MainWindowViewModel : ViewModelBase
         {
             return Directory.Exists(dir) && (
                 Directory.GetFiles(dir, "AAVSO_*.txt", SearchOption.AllDirectories).Length > 0 ||
-                Directory.GetFiles(dir, "FinalParams_*.json", SearchOption.AllDirectories).Length > 0 ||
-                Directory.GetFiles(dir, "FinalLightCurve_*.png", SearchOption.AllDirectories).Length > 0);
+                ResultsViewModel.TargetFiles(dir, "FinalParams_*.json").Count > 0 ||
+                ResultsViewModel.TargetFiles(dir, "FinalLightCurve_*.png").Count > 0);
         }
         catch { return false; }
     }
@@ -1784,9 +1784,7 @@ public partial class MainWindowViewModel : ViewModelBase
             var exoticLog = Path.Combine(dir, "exotic.log");
             if (File.Exists(exoticLog)) return exoticLog;
 
-            var diagDir = Path.Combine(dir, "Diagnostics");
-            if (!Directory.Exists(diagDir)) return null;
-            return Directory.GetFiles(diagDir, "EXOTIC_RunLog_*.log")
+            return Directory.GetFiles(dir, "EXOTIC_RunLog_*.log", SearchOption.AllDirectories)
                 .OrderByDescending(File.GetLastWriteTime)
                 .FirstOrDefault();
         }
@@ -2688,9 +2686,14 @@ public partial class MainWindowViewModel : ViewModelBase
             using var doc = JsonDocument.Parse(json);
             if (!doc.RootElement.TryGetProperty("FINAL PLANETARY PARAMETERS", out var pp)) return;
 
+            // Since October 2026 EXOTIC 4.3.2 writes the posterior interval under a parameter's own name
+            // ("0.1715 -0.0062/+0.0066") and the numbers it reports to AAVSO ("0.1730 +/- 0.0087") under
+            // that name plus a suffix, so the suffixed one is looked for first.
             static (string Val, string Unc) ParseVU(JsonElement el, string key)
             {
-                if (!el.TryGetProperty(key, out var v)) return ("", "");
+                bool hasAdjusted = el.TryGetProperty(key + " best-fit with adjusted uncertainty", out var v) &&
+                                   !string.IsNullOrWhiteSpace(v.ToString());
+                if (!hasAdjusted && !el.TryGetProperty(key, out v)) return ("", "");
                 var s   = v.ToString().Trim();
                 var idx = s.IndexOf("+/-");
                 if (idx < 0) return (s.Split(' ')[0], "");
@@ -2734,8 +2737,8 @@ public partial class MainWindowViewModel : ViewModelBase
             {
                 // Derive from depth percentage: depth% = (Rp/Rs)^2 * 100
                 rpRs = depthV; rpRsUnc = depthU;
-                if (double.TryParse(depthV, out var dv) &&
-                    double.TryParse(depthU, out var du) && dv > 0.1)
+                if (NumericParseService.TryParse(depthV, out var dv) &&
+                    NumericParseService.TryParse(depthU, out var du) && dv > 0.1)
                 {
                     rpRs    = (dv / 100.0).ToString("F6");
                     rpRsUnc = (du / 100.0).ToString("F6");
@@ -2743,13 +2746,21 @@ public partial class MainWindowViewModel : ViewModelBase
             }
 
             string snr = "";
-            if (double.TryParse(rpRs, out var rv) &&
-                double.TryParse(rpRsUnc, out var ru) && ru > 0)
+            if (NumericParseService.TryParse(rpRs, out var rv) &&
+                NumericParseService.TryParse(rpRsUnc, out var ru) && ru > 0)
                 snr = (rv / ru).ToString("F1");
 
+            var planet  = EquipmentTarget.PlanetName.Trim();
             var obsDate = Observation.ObsDate;
+            // The form can hold another target by now, or nothing after a restart; the report can't.
+            if (File.Exists(Results.ReportFullPath))
+            {
+                var header = AavsoReportImportService.ReadHeader(Results.ReportFullPath);
+                if (header.GetValueOrDefault("EXOPLANET_NAME") is { Length: > 0 } p) planet  = p;
+                if (header.GetValueOrDefault("OBSDATE")        is { Length: > 0 } d) obsDate = d;
+            }
             if (string.IsNullOrEmpty(obsDate) &&
-                !string.IsNullOrEmpty(tmidV) && double.TryParse(tmidV, out var jd))
+                NumericParseService.TryParse(tmidV, out var jd))
             {
                 try
                 {
@@ -2762,7 +2773,7 @@ public partial class MainWindowViewModel : ViewModelBase
 
             var entry = new Models.HistoryEntry
             {
-                Planet    = EquipmentTarget.PlanetName.Trim(),
+                Planet    = planet,
                 Obs       = Observation.AavsoCode,
                 ObsDate   = obsDate,
                 Submitted = DateTime.Today,

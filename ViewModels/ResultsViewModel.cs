@@ -197,11 +197,9 @@ public partial class ResultsViewModel : ViewModelBase
     {
         if (!Directory.Exists(saveDir)) return;
 
-        var lcFiles = Directory.GetFiles(saveDir, "FinalLightCurve_*.png", SearchOption.AllDirectories);
-        if (lcFiles.Length > 0)
+        if (LightCurveImage(saveDir, stellarVariabilityOnly) is { } image)
         {
-            var newest = lcFiles.OrderByDescending(File.GetLastWriteTime).First();
-            try { LightCurveBitmap = new Avalonia.Media.Imaging.Bitmap(newest); HasLightCurve = true; }
+            try { LightCurveBitmap = new Avalonia.Media.Imaging.Bitmap(image); HasLightCurve = true; }
             catch { }
         }
 
@@ -250,20 +248,52 @@ public partial class ResultsViewModel : ViewModelBase
     private string _lcFullPath     = "";
     private string _svFullPath     = "";
 
-    /// <summary>Files matching <paramref name="pattern"/> anywhere in the run folder except the
-    /// variables\ subtree, where EXOTIC writes per-field-variable outputs (not the target's).</summary>
-    private static List<string> TargetFiles(string saveDir, string pattern) =>
-        Directory.GetFiles(saveDir, pattern, SearchOption.AllDirectories)
-            .Where(f =>
-            {
-                var rel = Path.GetRelativePath(saveDir, f);
-                return !rel.StartsWith("variables" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                    && !rel.StartsWith("variables/", StringComparison.OrdinalIgnoreCase);
-            })
+    /// <summary>Files matching <paramref name="pattern"/> anywhere in the run folder except below
+    /// variables\, where EXOTIC writes per-field-variable outputs (not the target's),
+    /// Diagnostics\, where it puts its trial fit of each comparison star under the final names, and
+    /// another run's folder inside this one (made when this run's settings were loaded again).</summary>
+    public static List<string> TargetFiles(string saveDir, string pattern)
+    {
+        var oneRun = IsRunFolder(saveDir);
+        return Directory.GetFiles(saveDir, pattern, SearchOption.AllDirectories)
+            .Where(f => !Path.GetRelativePath(saveDir, f)
+                .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[..^1]
+                .Any(folder => folder.Equals("variables",   StringComparison.OrdinalIgnoreCase) ||
+                               folder.Equals("Diagnostics", StringComparison.OrdinalIgnoreCase)))
+            .Where(f => !oneRun || !IsRunFolder(Path.Combine(saveDir, TopFolder(saveDir, f))))
             .OrderBy(f => f.Count(c => c == Path.DirectorySeparatorChar || c == '/'))   // run root first
             .ToList();
+    }
 
-    public void ScanOutputFiles(string saveDir)
+    /// <summary>TransitLab writes every run's settings into the run's own folder.</summary>
+    private static bool IsRunFolder(string dir) => Directory.Exists(dir) && Directory.EnumerateFiles(dir, "inits_*.json").Any();
+
+    /// <summary>The folder directly under <paramref name="dir"/> that holds this file, or the
+    /// file's own name.</summary>
+    private static string TopFolder(string dir, string file) =>
+        Path.GetRelativePath(dir, file).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
+
+    /// <summary>The run's light curve. A stellar-variability-only run has none when EXOTIC finds no
+    /// catalog magnitude for a comparison star; its differential-magnitude plot takes the place.</summary>
+    private static string? LightCurveImage(string saveDir, bool stellarVariabilityOnly) =>
+        TargetFiles(saveDir, "FinalLightCurve_*.png").OrderByDescending(File.GetLastWriteTime).FirstOrDefault() ??
+        (stellarVariabilityOnly ? TargetFiles(saveDir, "Stellar_Variability_DifferentialMagnitude.png").FirstOrDefault() : null);
+
+    /// <summary>
+    /// The folder of the run that wrote the newest AAVSO report under <paramref name="saveDir"/>, or
+    /// saveDir itself when its reports aren't in run folders. After a restart saveDir is the folder
+    /// that holds every run, and the newest picture can be another night's (a later Quick Look
+    /// writes a picture but no report).
+    /// </summary>
+    public static string LatestReportRun(string saveDir)
+    {
+        var report = Directory.GetFiles(saveDir, "AAVSO_*.txt", SearchOption.AllDirectories).MaxBy(File.GetLastWriteTime);
+        if (report is null) return saveDir;
+        var run = Path.Combine(saveDir, TopFolder(saveDir, report));
+        return IsRunFolder(run) ? run : saveDir;
+    }
+
+    public void ScanOutputFiles(string saveDir, bool stellarVariabilityOnly = false)
     {
         EnsembleWarning = "";
         _reportFullPath = "";
@@ -273,8 +303,11 @@ public partial class ResultsViewModel : ViewModelBase
         SessionLogService.Write($"[Results] ScanOutputFiles: saveDir=\"{saveDir}\" exists={Directory.Exists(saveDir)}");
         if (!Directory.Exists(saveDir)) return;
 
-        var membershipPath = Path.Combine(saveDir, "ComparisonEnsemble.json");
-        if (File.Exists(membershipPath))
+        // A Quick Look writes into a QuickLook\ subfolder. Only these two places: at startup saveDir
+        // is the folder that holds every run, and another run's omission isn't this one's.
+        var membershipPath = new[] { saveDir, Path.Combine(saveDir, "QuickLook") }
+            .Select(folder => Path.Combine(folder, "ComparisonEnsemble.json")).FirstOrDefault(File.Exists);
+        if (membershipPath is not null)
         {
             try
             {
@@ -301,12 +334,10 @@ public partial class ResultsViewModel : ViewModelBase
             SessionLogService.Write($"[Results] ScanOutputFiles: reportFullPath=\"{_reportFullPath}\" exists={_reportVerified}");
         }
 
-        var images = Directory.GetFiles(saveDir, "FinalLightCurve_*.png", SearchOption.AllDirectories);
-        if (images.Length > 0)
+        if (LightCurveImage(saveDir, stellarVariabilityOnly) is { } image)
         {
-            var newest = images.OrderByDescending(File.GetLastWriteTime).First();
-            ImageFile   = "Image:  " + Path.GetFileName(newest);
-            _lcFullPath = newest;
+            ImageFile   = "Image:  " + Path.GetFileName(image);
+            _lcFullPath = image;
         }
 
         // The target's AID report only (prefer the WebObs 2.0 copy, which is the one to upload).
