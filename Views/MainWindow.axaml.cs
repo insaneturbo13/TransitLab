@@ -114,6 +114,14 @@ public partial class MainWindow : Window
             Position = new Avalonia.PixelPoint(wa.X, wa.Y);
     }
 
+    /// <summary>Issue #81: the height a window can have at most on this screen, without the taskbar and its
+    /// own title bar.</summary>
+    private double TallestThatFits()
+    {
+        var screen = Screens?.ScreenFromWindow(this) ?? Screens?.Primary;
+        return screen is null ? 700 : screen.WorkingArea.Height / (screen.Scaling > 0 ? screen.Scaling : 1.0) - 40;
+    }
+
     // ── Recent Sessions flyout ────────────────────────────────────────────────
 
     private void OnExoticSetupClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
@@ -144,7 +152,7 @@ public partial class MainWindow : Window
         {
             Title     = "Python & EXOTIC Setup",
             Width     = 900,
-            Height    = 700,
+            Height    = Math.Min(700, TallestThatFits()),
             MinWidth  = 640,
             MinHeight = 520,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
@@ -561,7 +569,8 @@ public partial class MainWindow : Window
         {
             Title                 = "Plate Solve Setup",
             Width                 = 680,
-            Height                = 560,   // shorter than its content: the settings scroll, Save/Close stay below
+            // shorter than its content: the settings scroll, Save/Close stay below
+            Height                = Math.Min(560, TallestThatFits()),
             MinHeight             = 300,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Content               = new PlateSolveSetupView { DataContext = setupVm },

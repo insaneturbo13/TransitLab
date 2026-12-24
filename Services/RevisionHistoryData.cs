@@ -51,6 +51,7 @@ public static class RevisionHistoryData
             "• Fix: answers you type for EXOTIC arrive intact when they contain letters such as é or symbols such as ±.",
             "• New: a note at the end of a run when the star at your Target X,Y isn't where EXOTIC expects your target. EXOTIC asks about this during the run, and with Auto prompts on TransitLab keeps your star without showing the question.",
             "• Fix: plate solving with NextAstro failed on every frame. NextAstro's replies list the image size in a place where astropy refuses to write it, so EXOTIC's code stopped before saving the solution. And when no stars can be found in a frame, such as a saturated one taken in twilight, the message now says so.",
+            "• Fix (issue #81): on a small screen, the two cards in Python & EXOTIC Setup scroll instead of disappearing behind the log. At the smallest window size, the Visualizer tab's Parameters button and the Archive tab's Remove button are no longer cut off.",
         ]),
         new("2.10.4", "2026-12-13",
         [
