@@ -3,6 +3,108 @@ using System.Reflection;
 using TransitLab.Services;
 using TransitLab.ViewModels;
 
+// This program also plays the programs TransitLab starts, so the tests need none of them installed. The run
+// tests give TransitLab this program in place of Python, so it is started as EXOTIC, and again as EXOTIC's
+// processes (the lines below).
+if (args is ["-u", "-m", "exotic.exotic", _, var initsPath, ..]) { PlayExotic(initsPath); return; }
+if (args is ["real-python", var launcherPid]) { PlayRealPython(int.Parse(launcherPid)); return; }
+if (args is ["worker"]) { Thread.Sleep(60_000); return; }
+if (args is ["-c", var code]) { if (code.Contains("__version__")) Console.Write(Environment.GetEnvironmentVariable("TL_TEST_EXOTIC_VERSION")); return; }
+// ldtk's file list, as JSON
+if (args is [var pickler, var namesJson, var pickle] && pickler.EndsWith(".py")) { File.Copy(namesJson, pickle, true); return; }
+
+// No test touches the user's own settings and logs, nor ldtk's files: they are in a folder of this run's own,
+// unless the harness has already set TRANSITLAB_DATA_DIR for the settings.
+var testData = Path.Combine(Path.GetTempPath(), "tl_test_data_" + Guid.NewGuid().ToString("N"));
+AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { Directory.Delete(testData, true); } catch { } };
+if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TRANSITLAB_DATA_DIR")))
+    Environment.SetEnvironmentVariable("TRANSITLAB_DATA_DIR", Path.Combine(testData, "settings"));
+Environment.SetEnvironmentVariable("LDTK_ROOT", Path.Combine(testData, "ldtk"));
+
+// Waits for something that runs on the app's UI thread.
+static void Finish(Task task, Action? meanwhile = null)
+{
+    for (var clock = System.Diagnostics.Stopwatch.StartNew(); !task.IsCompleted && clock.Elapsed.TotalSeconds < 30; Thread.Sleep(5))
+    {
+        Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        meanwhile?.Invoke();
+    }
+    Check(task.IsCompletedSuccessfully, $"It ends ({task.Exception?.InnerException})");
+}
+
+// Prints what EXOTIC prints on Windows; the inits file's name, or TL_TEST_EXOTIC_RUN, says which run to play.
+static void PlayExotic(string inits)
+{
+    var utf8 = new System.Text.UTF8Encoding(false);
+    var stdout = Console.OpenStandardOutput();
+    void Print(string s) { stdout.Write(utf8.GetBytes(s)); stdout.Flush(); }
+    string? Ask(string question) { Print(question); return new StreamReader(Console.OpenStandardInput(), utf8).ReadLine(); }
+    void RunLog(string s)
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(inits)!, "QuickLook", "Diagnostics"));
+        File.WriteAllText(Path.Combine(dir.FullName, "EXOTIC_RunLog_1.log"), "2026-12-23T17:08:18.795 [MainThread  ] DEBUG  log_info:9889 - [17:08] Error: Could not create the seeing plot.\r\n" + s);
+    }
+    const string crash = "2026-12-23T17:08:19.001 [MainThread  ] ERROR  _log_exception_with_fallback:10361 - Unhandled exception during EXOTIC run\r\n" +
+                         "Traceback (most recent call last):\r\n  File \"exotic.py\", line 42600, in main\r\n    return _main_impl()\r\n           ^^^^^^^^^^^^\r\n";
+    switch (Environment.GetEnvironmentVariable("TL_TEST_EXOTIC_RUN") ?? Path.GetFileNameWithoutExtension(inits))
+    {
+        case "steps":   // the inits file has this run's steps
+            foreach (var step in File.ReadAllLines(inits))
+                if (step.StartsWith("write ")) File.WriteAllText(step[6..], "");
+                else if (step.StartsWith("list ")) Print($"In the folder: {string.Join(", ", Directory.GetFiles(step[5..]).Select(Path.GetFileName))}.\r\n");
+                else if (step.StartsWith("exit ")) Environment.Exit(int.Parse(step[5..]));
+                else Print(step + "\r\n");
+            break;
+        case "no-ftp":   // ldtk asks its FTP server for the list of files when there is no saved one
+            if (File.Exists(Path.Combine(Environment.GetEnvironmentVariable("LDTK_ROOT")!, "server_file_list_vis-lowres.pkl"))) { Print("Limb darkening done\r\n"); break; }
+            Print("Traceback (most recent call last):\r\n  File \"C:\\env\\Lib\\site-packages\\ldtk\\client.py\", line 1, in __init__\r\nTimeoutError: timed out\r\n");
+            Environment.Exit(1);
+            break;
+        case "stop-4.3.1" or "crash-4.3.1":   // Python prints the reason; the log has none, but numba's own text with "ValueError:" in it
+            File.WriteAllText(Path.Combine(Path.GetDirectoryName(inits)!, "exotic.log"), "DEBUG:numba.core.ssa:on stmt: $230load_global.0 = global(ValueError: <class 'ValueError'>)\n" +
+                                                                                         "    $102load_global.0 = global(ZeroDivisionError: <class 'ZeroDivisionError'>) ['$102load_global.0']\n");
+            if (inits.Contains("crash"))
+                Console.Error.Write("Traceback (most recent call last):\r\n  File \"exotic.py\", line 2172, in main\r\n    imageData = hdul[extension].data\r\n                ^^^^^^^^^^^^^^^^^^^^\r\n" +
+                                    "ValueError: cannot reshape array of size 161280 into shape (500,650)\r\n" +
+                                    "Exception ignored in: <function Pool.__del__ at 0x000001>\r\nTraceback (most recent call last):\r\n  File \"pool.py\", line 271, in __del__\r\nOSError: [WinError 6] The handle is invalid\r\n");
+            Environment.Exit(1);
+            break;
+        case "talk":
+            Print("Line one\r\n\x1b[33mWarning: line two\x1b[0m\r\n");
+            foreach (var c in "|/-") { Print($"\rThinking {c} ... \r"); Thread.Sleep(110); }
+            Print("\rThinking ... DONE!\r\n");
+            Print($"Answer: {Ask("Your notes: ")}\r\n");
+            break;
+        case "target":
+            Print("Your input pixel coordinates: [445, 232]\r\nEXOTIC's calculated pixel coordinates: [378.2266465838459, 229.79411324808873]\r\n");
+            Print($"Answer: {Ask("Would you like to re-enter the pixel coordinates? (y/n): ")}\r\n");
+            break;
+        case "pool":   RunLog(crash + "concurrent.futures.process.BrokenProcessPool: A process ended abruptly\r\n"); Environment.Exit(1); break;
+        case "memory": RunLog(crash + "MemoryError\r\n"); Environment.Exit(1); break;
+        case "stop":   RunLog("2026-12-23T17:08:19.001 [MainThread  ] DEBUG  log_info:9889 - Error: every comparison star was rejected.\r\n"); break;
+        case "damaged-image":
+            Print("Corrupted file night1.FITS (Empty or corrupt FITS file) --removed from reduction\r\n");
+            break;
+        case "damaged-cache":
+            Print("Traceback (most recent call last):\r\n  File \"C:\\env\\Lib\\site-packages\\ldtk\\ldtk.py\", line 1, in __init__\r\nOSError: Empty or corrupt FITS file\r\n");
+            break;
+        case "workers":   // like a virtual environment's python.exe: only a launcher for the real Python
+            using (var python = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!, $"real-python {Environment.ProcessId}") { UseShellExecute = false })!)
+                python.WaitForExit();
+            break;
+    }
+}
+
+// Ends the moment its launcher does, and leaves its worker behind.
+static void PlayRealPython(int launcherPid)
+{
+    using var launcher = System.Diagnostics.Process.GetProcessById(launcherPid);
+    using var worker = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!, "worker") { UseShellExecute = false })!;
+    Console.WriteLine($"worker {worker.Id}");
+    launcher.WaitForExit();
+    System.Diagnostics.Process.GetCurrentProcess().Kill();
+}
+
 static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
@@ -201,6 +303,636 @@ config.AllowPartialComparisonEnsemble = false;
 var strictInit = (System.Text.Json.Nodes.JsonObject)buildInits.Invoke(mainVm, new object?[] { null })!;
 Check(!strictInit["optional_info"]!["allow_partial_comparison_ensemble"]!.GetValue<bool>(), "Preserve strict ensemble opt-out");
 Console.WriteLine("Stable/pre-release compatibility checks passed.");
+
+// ── Files written by EXOTIC 4.3.2, and TransitLab's own read back ────────────────────────────
+{
+    var et = mainVm.EquipmentTarget;
+    var ob = mainVm.Observation;
+    var inv = System.Globalization.CultureInfo.InvariantCulture;
+    var applyInits = vmType.GetMethod("ApplyInits", fields)!;
+    void Load(string json) => applyInits.Invoke(mainVm, [System.Text.Json.Nodes.JsonNode.Parse(json)!.AsObject()]);
+    string Build() => ((System.Text.Json.Nodes.JsonObject)buildInits.Invoke(mainVm, new object?[] { null })!).ToJsonString();
+
+    // What TransitLab writes, it can load again.
+    ob.Latitude = "31.6751"; ob.Longitude = "-110.9522"; ob.Elevation = "1285";
+    et.CameraType = "CCD"; et.Binning = "1x1"; et.Filter = "V"; et.PixelScale = "5.21 arcsec/pix";
+    et.PlanetName = "WASP-43 b"; et.TargetRa = "154.9081869"; et.TargetDec = "-9.8064431";
+    et.OrbitalPeriod = "0.813474057"; et.MidTransitTime = "2457650.409087"; et.MidTransitTimeUnc = "2.7e-05";
+    et.TargetXY = "[424, 286]"; et.CompXY = "[[465, 183], [512, 263]]";
+    var written = Build();
+    Check(written.Contains("\"Obs. Latitude\":\"\\u002B31.6751\"") && written.Contains("\"Obs. Longitude\":\"-110.9522\""),
+        "Latitude and longitude go out with a sign: EXOTIC stops and asks when one is missing");
+    ob.Latitude = ob.Longitude = ob.Elevation = et.TargetRa = et.TargetDec = et.TargetXY = et.CompXY = et.MidTransitTime = "";
+    Load(written);
+    Check(ob.Latitude == "+31.6751" && ob.Longitude == "-110.9522", $"Reload keeps the site: \"{ob.Latitude}\", \"{ob.Longitude}\"");
+    Check(et.TargetXY == "[424, 286]" && et.CompXY == "[[465, 183], [512, 263]]", $"Reload keeps the star positions: \"{et.TargetXY}\", \"{et.CompXY}\"");
+    Check(Build() == written, "Loading and writing again changes nothing");
+
+    // A longitude without a sign can be a western one that lost its minus: only the user knows, so EXOTIC gets to ask.
+    Load("""{"user_info": {"Obs. Latitude": 31.68, "Obs. Longitude": "110:52:42"}}""");
+    Check(ob.Latitude == "31.68" && ob.Longitude == "110.878333333", $"Loading adds no sign: \"{ob.Latitude}\", \"{ob.Longitude}\"");
+    Check(Build() is var unsigned && unsigned.Contains("\"Obs. Latitude\":\"\\u002B31.68\"") && unsigned.Contains("\"Obs. Longitude\":\"110.878333333\""), "Writing adds none to a longitude");
+
+    // EXOTIC's own sample inits.json (4.3.2, shortened): other names, sexagesimal coordinates, no filter range.
+    et.Filter = "V";
+    Load("""
+    {"user_info": {"AAVSO Observer Code (N/A if none)": "ABC", "Secondary Observer Codes (N/A if none)": "DEF",
+       "Obs. Latitude": "+32.41638889", "Obs. Longitude": "-110:44:04", "Obs. Elevation (meters)": 2616,
+       "Camera Type (CCD or DSLR)": "CCD", "Pixel Binning": "1x1", "Filter Name (aavso.org/filters)": "R",
+       "Target Star X & Y Pixel": [424, 286], "Comparison Star(s) X & Y Pixel": [[465, 183], [512, 263]]},
+     "planetary_parameters": {"Planet Name": "HAT-P-32 b", "Host Star Name": "HAT-P-32",
+       "Target Star RA": "02:04:10", "Target Star Dec": "+46:41:23", "Orbital Period (days)": 2.1500082,
+       "Published Mid-Transit Time": 2455867.402743, "Published Mid-Transit Time Standard": "UNKNOWN",
+       "Mid-Transit Time Uncertainty": 4.9e-05},
+     "optional_info": {"Filter Minimum Wavelength (nm)": null, "Filter Maximum Wavelength (nm)": null,
+       "Image Scale (Ex: 5.21 arcsecs/pixel)": "5.21 arcsecs/pixel", "stellar_variability_only": "y"}}
+    """);
+    Check(ob.AavsoCode == "ABC" && ob.SecondaryCode == "DEF", "Observer codes under the Colab notebooks' names");
+    Check(ob.Latitude == "+32.41638889" && ob.Longitude == "-110.734444444" && ob.Elevation == "2616", $"EXOTIC's site: {ob.Latitude} {ob.Longitude} {ob.Elevation}");
+    Check(et.TargetRa == "31.041666667" && et.TargetDec == "46.689722222", $"Sexagesimal RA is hours, Dec degrees: {et.TargetRa} {et.TargetDec}");
+    Check(et.TargetXY == "[424, 286]" && et.CompXY == "[[465, 183], [512, 263]]", $"Star positions as JSON lists: {et.TargetXY} {et.CompXY}");
+    Check(et.MidTransitTime == "2455867.402743" && et.MidTransitTimeStandard == "", $"Mid-transit time under its current name: {et.MidTransitTime} \"{et.MidTransitTimeStandard}\"");
+    Check(et.FilterMin == "561.7" && et.FilterMax == "719.7", $"A file without a filter range gets the filter's own: {et.FilterMin}-{et.FilterMax}");
+    Check(et.PixelScale == "5.21 arcsecs/pixel" && et.StellarVariabilityOnly, "Image scale and a y/n flag");
+    et.StellarVariabilityOnly = false;
+
+    // A file from EXOTIC's Colab notebook: NaN, N/A, folders of another computer, and the short
+    // names EXOTIC also takes.
+    var messages = new List<string>();
+    mainVm.ShowErrorFunc = (title, text) => { messages.Add($"{title}: {text}"); return Task.CompletedTask; };
+    var picked = Path.Combine(Path.GetTempPath(), $"tl-load-{Guid.NewGuid():N}.json");
+    mainVm.OpenFilePickerFunc = _ => Task.FromResult<string?>(picked);
+    try
+    {
+        File.WriteAllText(picked, """
+        {"user_info": {"Directory with FITS files": "OTHER_PC", "Directory to Save Plots": "EXOTIC_output", "Directory of Darks": null,
+           "AAVSO Observer Code (N/A if none)": "N/A", "Secondary Observer Codes (N/A if none)": "n/a", "Observing Notes": "N/A", "Camera Type (e.g., CCD or DSLR)": "DSLR"},
+         "planetary_parameters": {"Planet Name": "WASP-43 b", "Host Star Name": "\"NaN\" star", "Orbital Period (days)": 0.813474, "Orbital Period Uncertainty": NaN,
+           "Rp/Rs": 0.1594, "Rp/Rs Uncertainty": 0.0004, "a/R*": 4.867, "a/R* Uncertainty": -Infinity, "Orbital Inclination (deg)": 82.11,
+           "Orbital Inclination (deg) Uncertainity": 0.1, "Orbital Eccentricity": 0.0035, "Star Metallicity [FE/H]": -0.05}}
+        """.Replace("OTHER_PC", OperatingSystem.IsWindows() ? "/content/drive/MyDrive/WASP-43" : @"D:\\nights\\WASP-43"));
+        mainVm.LoadInitsCommand.ExecuteAsync(null).Wait();
+        Check(messages.Count == 0 && et.PlanetName == "WASP-43 b" && et.HostStarName == "\"NaN\" star" && et.OrbitalPeriod == "0.813474" && et.OrbitalPeriodUnc == "",
+            $"A file with NaN loads, and the NaN is blank: {string.Join("; ", messages)} {et.PlanetName}, {et.HostStarName}, {et.OrbitalPeriodUnc}");
+        Check(ob.FitsDir == "" && ob.SaveDir == "", $"Folders this computer can't have stay blank: \"{ob.FitsDir}\", \"{ob.SaveDir}\"");
+        Check(ob.AavsoCode == "" && ob.SecondaryCode == "" && et.Notes == "" && et.CameraType == "DSLR", $"N/A is blank: {ob.AavsoCode}, {ob.SecondaryCode}, {et.Notes}; {et.CameraType}");
+        Check(et.RpRs == "0.1594" && et.RpRsUnc == "0.0004" && et.ARs == "4.867" && et.ARsUnc == "" && et.Inclination == "82.11" && et.InclinationUnc == "0.1"
+              && et.Eccentricity == "0.0035" && et.Metallicity == "-0.05",
+            $"EXOTIC's other names: {et.RpRs} {et.RpRsUnc} {et.ARs} {et.ARsUnc} {et.Inclination} {et.InclinationUnc} {et.Eccentricity} {et.Metallicity}");
+
+        foreach (var (content, why) in new[] { ("{\"user_info\": {", "a damaged file"), ("{\"rows\": []}", "some other JSON file"), ("[]", "a list") })
+        {
+            messages.Clear();
+            File.WriteAllText(picked, content);
+            mainVm.LoadInitsCommand.ExecuteAsync(null).Wait();
+            Check(messages.Count == 1 && messages[0].Contains(picked) && et.PlanetName == "WASP-43 b", $"Say so for {why}, and leave the form alone: {string.Join("; ", messages)}");
+        }
+        messages.Clear();
+        mainVm.LoadRecentSessionCommand.ExecuteAsync(new SessionRecord { Label = "x", Path = picked + ".gone" }).Wait();
+        Check(messages.Count == 1, "Say so when a recent session's file is gone");
+    }
+    finally { File.Delete(picked); }
+
+    // A declared time standard stays with its value, and only with that value.
+    foreach (var declared in new[] { "\"Published Mid-Transit Time\": 2454963.6568, \"Published Mid-Transit Time Standard\": \"HJD_UTC\"",
+                                     "\"Published Mid-Transit Time (HJD_UTC)\": 2454963.6568" })
+    {
+        Load("{\"planetary_parameters\": {" + declared + ", \"Published Mid-Transit Time Reference\": \"Smith 2009\"}}");
+        var pp = System.Text.Json.Nodes.JsonNode.Parse(Build())!["planetary_parameters"]!;
+        Check((double)pp["Published Mid-Transit Time (BJD-UTC)"]! == 2454963.6568 && (string?)pp["Published Mid-Transit Time Standard"] == "HJD_UTC"
+              && (string?)pp["Published Mid-Transit Time Reference"] == "Smith 2009", "Send the time standard on: " + pp.ToJsonString());
+        Check(et.MidTransitTimeLabel.Contains("HJD_UTC"), "Show the time standard next to the value");
+    }
+    et.MidTransitTime = "2455867.402743";
+    Check(!Build().Contains("HJD_UTC") && et.MidTransitTimeLabel.Contains("BJD_TDB"), "Another value drops the old one's standard");
+
+    // The archive's transit time keeps every digit.
+    var archiveNumber = typeof(NeaService).GetMethod("F", BindingFlags.NonPublic | BindingFlags.Static)!;
+    var tranmid = (string)archiveNumber.Invoke(null, [System.Text.Json.Nodes.JsonNode.Parse("2457202.184881")])!;
+    Check(tranmid == "2457202.184881", "Archive mid-transit time is not rounded: " + tranmid);
+
+    // The archive gives the transit depth in percent; it stands in for a missing or impossible Rp/Rs.
+    // (Shortened rows. The archive has no TIC candidate, only ExoFOP does, and "55 Cnc e" has no transit time here.)
+    string? Archive(string url)
+    {
+        string planet = System.Text.RegularExpressions.Regex.Match(url, @"\('([^']+)'\)|pl_name='([^']+)'").Value.Trim('(', ')').Replace("pl_name=", "").Trim('\'');
+        if (url.Contains("exofop")) return """{"coordinates":{"ra":"154.9","dec":"-9.8"}}""";
+        if (planet.StartsWith("TIC", StringComparison.OrdinalIgnoreCase)) return "[]";
+        var values = planet switch
+        {
+            "55 Cnc e" => "\"pl_orbper\":0.7365,\"pl_ratror\":null,\"pl_trandep\":0.036,\"pl_trandeperr1\":0.002",
+            "HATS-3 b" => "\"pl_orbper\":3.5479,\"pl_ratror\":10.1,\"pl_trandep\":1.02,\"pl_tranmid\":2456155.96734",
+            _          => "\"pl_orbper\":0.8135,\"pl_ratror\":0.1594,\"pl_tranmid\":2457650.409087",
+        };
+        return $"[{{\"pl_name\":\"{planet}\",{values}}}]";
+    }
+    new CannedWeb(Archive).InPlaceOf(typeof(NeaService), typeof(ExoFopService));
+    var fromDepth = NeaService.FetchAsync("55 Cnc e").Result!;
+    Check(Math.Abs(double.Parse(fromDepth.RpRs, inv) - 0.018974) < 1e-6 && Math.Abs(double.Parse(fromDepth.RpRsUnc, inv) - 0.000527) < 1e-6, $"Rp/Rs from a depth of 0.036 ± 0.002%: {fromDepth.RpRs} ± {fromDepth.RpRsUnc}");
+    fromDepth = NeaService.FetchAsync("HATS-3 b").Result!;
+    Check(Math.Abs(double.Parse(fromDepth.RpRs, inv) - 0.10100) < 1e-5 && fromDepth.RpRsWarning.Contains("transit depth"), $"Rp/Rs 10.1 is replaced from a depth of 1.02%: {fromDepth.RpRs} ({fromDepth.RpRsWarning})");
+
+    // A report's published transit time, not the night's own fit; and its filter range.
+    var report = Path.GetTempFileName();
+    string[] common = ["#TYPE=EXOPLANET", "#EXOPLANET_NAME=WASP-43 b", "#STAR_NAME=WASP-43", "#FILTER=L"];
+    const string priors = "\"Period\":{\"value\":\"0.813474057\",\"uncertainty\":\"0.000000014\"},\"Rp/R*\":{\"value\":\"0.15940\",\"uncertainty\":\"0.00040\"}," +
+                          "\"a/R*\":{\"value\":\"4.867\",\"uncertainty\":\"0.023\"},\"inc\":{\"value\":\"82.11\",\"uncertainty\":\"0.10\"},\"ecc\":{\"value\":\"0.0\",\"uncertainty\":null}";
+    const string fitted = "#RESULTS-XC={\"Tc\":{\"value\":\"2461389.94992\",\"uncertainty\":\"0.00095\",\"units\":\"BJD_TDB\"}}";
+    try
+    {
+        File.WriteAllLines(report, [.. common, "#PRIORS-XC={" + priors + ",\"Tc\":{\"value\":\"2457650.40909\",\"uncertainty\":\"0.000027\"}}", fitted,
+            "#TIMING-XC={\"ephemeris\":{\"source_epoch\":2457650.409087,\"source_standard\":\"HJD_UTC\",\"source_reference\":\"Smith 2016\",\"model_epoch\":2457650.41,\"model_standard\":\"BJD_TDB\",\"status\":\"verified\"}}",
+            "#FILTER-XC={\"name\":\"L\",\"desc\":\"Luminance\",\"filter_width\":{\"left_side_wavelength\":{\"value\":\"402.5\",\"units\":\"nm\"},\"right_side_wavelength\":{\"value\":\"698.5\",\"units\":\"nm\"}}}"]);
+        var now = AavsoReportImportService.Parse(report);
+        Check(now.Tc == 2457650.409087 && now.TcUnc == 0.000027 && now.TcStandard == "HJD_UTC" && now.TcReference == "Smith 2016", $"Published transit time in full, with its standard: {now.Tc} {now.TcStandard}");
+        Check(now.WlMin == 402.5 && now.WlMax == 698.5, $"Filter range from filter_width: {now.WlMin}-{now.WlMax}");
+
+        // Importing fills the form. EXOTIC 4.3.1 knows no time standards: it gets the time as the
+        // report has it in BJD_TDB.
+        var applyReport = vmType.GetMethod("ApplyReportAsync", fields)!;
+        foreach (var (prerelease, time) in new[] { (true, ("2457650.409087", "HJD_UTC", "Smith 2016")), (false, ("2457650.41", "", "")) })
+        {
+            vmType.GetField("_isPrereleaseActive", fields)!.SetValue(mainVm, prerelease);
+            Check(((Task<bool>)applyReport.Invoke(mainVm, [now])!).Result && (et.MidTransitTime, et.MidTransitTimeStandard, et.MidTransitTimeReference) == time,
+                $"Transit time from a report, for the {(prerelease ? "pre-release" : "stable version")}: {et.MidTransitTime} \"{et.MidTransitTimeStandard}\" \"{et.MidTransitTimeReference}\"");
+            Check(et.FilterMin == "402.5" && et.FilterMax == "698.5" && et.RpRs == "0.1594", $"And its filter range and radius ratio: {et.FilterMin}-{et.FilterMax}, {et.RpRs}");
+        }
+
+        File.WriteAllLines(report, [.. common, "#PRIORS-XC={" + priors + "}", fitted,
+            "#FILTER-XC={\"name\":\"L\",\"desc\":\"Luminance\",\"fwhm\":[{\"value\":\"402.5\",\"units\":\"nm\"},{\"value\":\"698.5\",\"units\":\"nm\"}]}"]);
+        var stable = AavsoReportImportService.Parse(report);
+        Check(stable.Tc is null && stable.FittedTc == 2461389.94992 && stable.WlMin == 402.5 && stable.WlMax == 698.5, "A 4.3.1 report has no published time; its fwhm list still reads");
+        Check(((Task<bool>)applyReport.Invoke(mainVm, [stable])!).Result && et.MidTransitTime == "2457650.409087", "Then the archive's is used: " + et.MidTransitTime);
+        foreach (var planet in new[] { "55 Cnc e", "TIC 220432308 b" })
+        {
+            et.HostStarName = "WASP-43"; et.MidTransitTime = "2457650.409087"; et.Teff = "4500"; et.Logg = "4.6";
+            Check(((Task<bool>)applyReport.Invoke(mainVm, [stable with { PlanetName = planet, HostStarName = planet[..^2] }])!).Result
+                  && et.HostStarName == planet[..^2] && et.MidTransitTime == "2461389.94992" && et.MidTransitTimeUnc == "0.00095" && et.Teff == "" && et.Logg == "",
+                $"{planet}: without one there either, the night's own time, and nothing of the previous planet's: {et.HostStarName}, {et.MidTransitTime}, {et.Teff}, {et.Logg}");
+        }
+    }
+    finally { File.Delete(report); }
+
+    // Values EXOTIC 4.3.2 writes as posterior intervals: History takes the ones that went to AAVSO,
+    // both for a submission's own row and for a FinalParams file imported on the History tab.
+    var finals = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "tl_finalparams_" + Guid.NewGuid().ToString("N"), "run")).FullName;
+    try
+    {
+        var final432 = Path.Combine(finals, "FinalParams_WASP-43b_23-Dec-2026.json");
+        File.WriteAllText(final432, "{\"FINAL PLANETARY PARAMETERS\":{" +
+            "\"Mid-Transit Time (Tmid)\":\"2461389.95005 -0.00094/+0.00092 BJD_TDB\"," +
+            "\"Mid-Transit Time (Tmid) best-fit with adjusted uncertainty\":\"2461389.94992 +/- 0.00095 BJD_TDB\"," +
+            "\"Orbital Inclination (inc)\":\"82.1 +/- 0.3\",\"Orbital Inclination (inc) best-fit with adjusted uncertainty\":\"\"}}");
+        File.WriteAllLines(Path.Combine(finals, "AAVSO_WASP-43b_23-Dec-2026.txt"), ["#TYPE=EXOPLANET", "#EXOPLANET_NAME=WASP-43 b"]);
+
+        var history   = new HistoryViewModel();
+        var submitted = new ResultsViewModel();
+        submitted.ScanOutputFiles(finals);
+        vmType.GetField("<History>k__BackingField", fields)!.SetValue(mainVm, history);
+        vmType.GetField("<Results>k__BackingField", fields)!.SetValue(mainVm, submitted);
+        vmType.GetMethod("RecordSubmissionFromFinalParams", fields)!.Invoke(mainVm, null);
+        Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        Check(history.Entries.Count == 1 && history.Entries[0].Tmid == "2461389.94992" && history.Entries[0].TmidUnc == "0.00095",
+            "A submission's History row has Tmid with its uncertainty from a 4.3.2 pre-release");
+        Check(history.Entries[0].Inc == "82.1", "A blank adjusted value leaves the plain one in use: " + history.Entries[0].Inc);
+
+        history.OpenJsonFunc = () => Task.FromResult<string?>(final432);
+        history.ImportJsonCommand.ExecuteAsync(null).Wait();
+        Check(history.Entries.Count == 2 && history.Entries[0].Tmid == "2461389.94992" && history.Entries[0].TmidUnc == "0.00095" && history.Entries[0].Inc == "82.1",
+            "Importing that FinalParams file gives the same Tmid, uncertainty and inclination");
+
+        // 4.3.1 has the depth under another name, and no adjusted values.
+        var run431   = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(finals)!, "run431")).FullName;
+        var final431 = Path.Combine(run431, "FinalParams_HAT-P-22b_01-Jan-2026.json");
+        File.WriteAllText(final431, """{"FINAL PLANETARY PARAMETERS":{"Mid-Transit Time (Tmid)":"2460676.61234 +/- 0.00067 BJD_TDB","Transit depth (Rp/Rs)^2":"2.54 +/- 0.11 [%]"}}""");
+        File.SetLastWriteTimeUtc(final431, DateTime.UtcNow.AddMinutes(1));      // the newest one is the run's
+        File.WriteAllLines(Path.Combine(run431, "AAVSO_HAT-P-22b_01-Jan-2026.txt"), ["#TYPE=EXOPLANET", "#EXOPLANET_NAME=HAT-P-22 b"]);
+        submitted.ScanOutputFiles(run431);
+        foreach (var way in new[] { "A submission", "Import JSON" })
+        {
+            if (way == "A submission") vmType.GetMethod("RecordSubmissionFromFinalParams", fields)!.Invoke(mainVm, null);
+            else { history.OpenJsonFunc = () => Task.FromResult<string?>(final431); history.ImportJsonCommand.ExecuteAsync(null).Wait(); }
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            var row = history.Entries[0];
+            Check(row.Tmid == "2460676.61234" && row.TmidUnc == "0.00067" && row.Depth == "2.54" && row.RpRs == "0.025400" && row.RpRsUnc == "0.001100",
+                $"{way} of 4.3.1 keeps the depth and both uncertainties: {row.Tmid} {row.TmidUnc} {row.Depth} {row.RpRs} {row.RpRsUnc}");
+        }
+        Check(history.Entries.Count == 4, $"Each of them is a row of its own: {history.Entries.Count}");
+    }
+    finally { Directory.Delete(Path.GetDirectoryName(finals)!, true); }
+
+    // A Quick Look keeps its files, the log included, in a QuickLook subfolder.
+    var qlRun = Path.Combine(Path.GetTempPath(), "tl-quicklook-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        var qlLogs = Directory.CreateDirectory(Path.Combine(qlRun, "QuickLook", "Diagnostics")).FullName;
+        File.WriteAllText(Path.Combine(qlRun, "QuickLook", "ComparisonEnsemble.json"), """{"partial":true,"warning":"Partial comparison ensemble: omitted Comp 2."}""");
+        File.WriteAllText(Path.Combine(qlLogs, "EXOTIC_RunLog_20261223T162705_720316_pid1.log"), "");
+        var quick = new ResultsViewModel();
+        quick.ScanOutputFiles(qlRun);
+        Check(quick.EnsembleWarning.Contains("omitted Comp 2"), "Quick Look shows which comparison star was left out");
+        var findLog = vmType.GetMethod("FindExoticErrorLogPath", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Check((string?)findLog.Invoke(null, [qlRun]) is { } found && found.StartsWith(qlLogs), "Find a failed Quick Look's own log");
+    }
+    finally { Directory.Delete(qlRun, true); }
+    Console.WriteLine("EXOTIC 4.3.2 file checks passed.");
+}
+
+// ── Running and setting up EXOTIC 4.3.2 ──────────────────────────────────────────────────────
+{
+    var et = mainVm.EquipmentTarget;
+    var ob = mainVm.Observation;
+    var work = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "tl-run-" + Guid.NewGuid().ToString("N"))).FullName;
+    string Dir(params string[] parts) => Directory.CreateDirectory(Path.Combine([work, .. parts])).FullName;
+    void Touch(string file, DateTime? written = null)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        File.WriteAllText(file, Path.GetFileName(file));
+        if (written is { } t) File.SetLastWriteTime(file, t);
+    }
+    System.Text.Json.Nodes.JsonObject Inits(object? preReduced = null) => (System.Text.Json.Nodes.JsonObject)buildInits.Invoke(mainVm, [preReduced])!;
+    try
+    {
+        // The released 4.3.2 and anything later has what the 4.3.2 pre-release has.
+        foreach (var (version, has) in new (string?, bool)[] { ("4.3.1", false), (null, false), ("4.3.2.dev266+g139833d6b.d20261223", true), ("4.3.2", true), ("4.4.0.dev1", true) })
+        {
+            versionField.SetValue(mainVm, version);
+            Check(Inits()["optional_info"]!.AsObject().ContainsKey("use_ensemble_photometry_rather_than_single_comp") == has, $"Pre-release options for EXOTIC {version ?? "(unknown)"}");
+        }
+        versionField.SetValue(mainVm, "4.3.2.dev266+g139833d6b.d20261223");
+        Check(ExoticRuntimeService.IsSameBuild("4.3.2.dev266+g139833d6b.d20261223", "4.3.2.dev266+g139833d6b.d20261224"), "The day a commit was built doesn't make it a new version");
+        Check(!ExoticRuntimeService.IsSameBuild("4.3.2.dev266+g139833d6b.d20261223", "4.3.2.dev270+g0a1b2c3d4.d20261223"), "Another commit is a new version");
+
+        // A calibration folder without FITS files isn't sent: EXOTIC would ask for another one without end.
+        ob.DarksDir = Dir("night", "Darks"); ob.FlatsDir = Path.Combine(work, "gone"); ob.BiasDir = Dir("night", "Bias");
+        Touch(Path.Combine(ob.DarksDir, "readme.txt")); Touch(Path.Combine(ob.BiasDir, "bias_001.FITS.gz"));
+        var ui = Inits()["user_info"]!;
+        Check(ui["Directory of Darks"] is null && ui["Directory of Flats"] is null && (string?)ui["Directory of Biases"] == ob.BiasDir, "Only calibration folders with FITS files are sent");
+        // The pre-release also takes a single file, such as a ready-made master; .fts.gz is no name EXOTIC knows.
+        var flats = Dir("night", "Flats"); var masterFlat = Path.Combine(flats, "MasterFlat.fits.fz");
+        Touch(Path.Combine(flats, "flat_001.fts.gz")); ob.FlatsDir = flats;
+        Check(Inits()["user_info"]!["Directory of Flats"] is null, "A folder with files EXOTIC can't take isn't sent");
+        Touch(masterFlat); ob.FlatsDir = masterFlat;
+        foreach (var (version, sent) in new[] { ("4.3.1", null), ("4.3.2.dev266+g139833d6b.d20261223", masterFlat) })
+        {
+            versionField.SetValue(mainVm, version);
+            Check((string?)Inits()["user_info"]!["Directory of Flats"] == sent, $"A single master file for EXOTIC {version}: {sent ?? "no"}");
+        }
+        ob.DarksDir = ob.FlatsDir = ob.BiasDir = "";
+
+        // Blank is an answer; null makes EXOTIC stop and ask.
+        ob.AavsoCode = ob.SecondaryCode = et.Notes = "";
+        ui = Inits()["user_info"]!;
+        Check((string?)ui["AAVSO Observer Code (blank if none)"] == "" && (string?)ui["Secondary Observer Codes (blank if none)"] == "" && (string?)ui["Observing Notes"] == "",
+            "Blank observer codes and notes go out as blank text");
+        et.PixelScale = "0,63";
+        Check((string?)Inits()["optional_info"]!["Pixel Scale (Ex: 5.21 arcsecs/pixel)"] == "0.63", "A decimal comma in the pixel scale");
+
+        // A candidate is a planet the archive doesn't have, whatever its name; without network
+        // EXOTIC's rule for names decides.
+        bool IsCandidate(string planet) { et.PlanetName = planet; return et.IsCandidateAsync().Result; }
+        var web = new CannedWeb(url => url.Contains("TOI-9999") ? "[]" : """[{"pl_name":"TIC 237913194 b"}]""").InPlaceOf(typeof(NeaService));
+        Check(!IsCandidate("TIC 237913194 b") && web.Requests == 3 && !IsCandidate("tic 237913194 b ") && web.Requests == 3, $"A confirmed planet named TIC, asked about once: {web.Requests} requests");
+        Check(IsCandidate("TOI-9999 b"), "A planet the archive doesn't have");
+        new CannedWeb(_ => null).InPlaceOf(typeof(NeaService));
+        foreach (var (name, candidate) in new[] { ("TOI-1019.01", true), ("TIC 220432308", true), ("WASP-12 b", false), ("TOI-214 b", false) })
+            Check(IsCandidate(name) == candidate, $"Without network {name} is a candidate: {candidate}");
+
+        // What Save & Run asks for depends on the EXOTIC that will run: this program, playing one of each.
+        var self = Path.Combine(AppContext.BaseDirectory, "TransitLab.RegressionTests" + (OperatingSystem.IsWindows() ? ".exe" : ""));
+        vmType.GetField("<Results>k__BackingField", fields)!.SetValue(mainVm, new ResultsViewModel());
+        string message = "";
+        mainVm.ShowErrorFunc = (_, text) => { message = text; return Task.CompletedTask; };
+        void AskedFor(string exotic, string planet, string[] expected, string[] not)
+        {
+            Environment.SetEnvironmentVariable("TL_TEST_EXOTIC_VERSION", exotic);
+            config.PythonExePath = self;
+            et.PlanetName = planet;
+            Finish((Task)vmType.GetMethod("SaveAndRunAsync", fields)!.Invoke(mainVm, ["-red"])!);   // stops here: there is no FITS folder
+            Check(message.Contains("• FITS Files Directory") && expected.All(message.Contains) && !not.Any(message.Contains), $"EXOTIC {exotic}, {planet}, asked for:\n{message}");
+        }
+        new CannedWeb(url => url.Contains("TOI-9999") ? "[]" : """[{"pl_name":"TIC 237913194 b"}]""").InPlaceOf(typeof(NeaService));
+        et.RpRs = et.ARs = et.Inclination = et.Teff = et.Logg = et.Metallicity = "";
+        et.SetMidTransitTime(("2454963.6568", "HJD_UTC", ""));
+        ob.Longitude = "110.88"; ob.Latitude = "31.68";
+        AskedFor("4.3.2.dev266+g139833d6b", "TOI-9999 b", ["110.88 needs its sign"], ["• Rp/Rs", "• a/Rs", "• Orbital Inclination", "• Star", "• Mid-Transit Time", "• Observatory Latitude"]);
+        AskedFor("4.3.2.dev266+g139833d6b", "TIC 237913194 b", ["• Rp/Rs", "• a/Rs", "• Orbital Inclination"], ["• Star", "• Mid-Transit Time"]);
+        AskedFor("4.3.1", "TOI-9999 b", ["• Rp/Rs", "• a/Rs", "• Orbital Inclination", "• Star Effective", "• Star Metallicity", "• Star Surface", "• Mid-Transit Time  (it is in HJD_UTC"], []);
+        et.SetMidTransitTime(("2454963.6568", "bjd-tdb", "")); ob.Longitude = "-110.88";
+        AskedFor("4.3.1", "TOI-9999 b", ["• Rp/Rs"], ["• Mid-Transit Time", "• Observatory Longitude"]);
+        versionField.SetValue(mainVm, "4.3.2.dev266+g139833d6b.d20261223");
+
+        // A re-fit of a report keeps the report's own site.
+        var report = Path.Combine(work, "AAVSO_x.txt");
+        File.WriteAllLines(report, ["#TYPE=EXOPLANET", "#EXOPLANET_NAME=WASP-43 b", "#OBSLAT=+31.68", "#OBSLON=-110.88", "#OBSELEV=1268.0",
+            "#PRIORS-XC={\"Period\":{\"value\":\"0.813\"},\"Rp/R*\":{\"value\":\"0.159\"},\"a/R*\":{\"value\":\"4.867\"},\"inc\":{\"value\":\"82.11\"},\"ecc\":{\"value\":\"0.0\"}}",
+            "#RESULTS-XC={\"Tc\":{\"value\":\"2461389.94992\"}}"]);
+        var data = AavsoReportImportService.Parse(report);
+        ob.Latitude = "-33.85"; ob.Longitude = "151.2"; ob.Elevation = "10";
+        ui = Inits(new MainWindowViewModel.PreReducedExtras(report, "BJD_TDB", "flux", 60, null, null, null, null, data.Latitude, data.Longitude, data.Elevation))["user_info"]!;
+        Check((string?)ui["Obs. Latitude"] == "+31.68" && (string?)ui["Obs. Longitude"] == "-110.88" && (double)ui["Obs. Elevation (meters; Note: leave blank if unknown)"]! == 1268,
+            "The report's site, not the one in the form: " + ui.ToJsonString());
+        Check((string?)Inits()["user_info"]!["Obs. Latitude"] == "-33.85", "The form's site for everything else");
+
+        // After a restart the save folder holds every run: the report and its picture come from one run.
+        var (run1, run2) = (Dir("save", "WASP-43 b_Results1"), Dir("save", "HAT-P-32 b_Results1"));
+        var early = DateTime.Now.AddHours(-2);
+        Touch(Path.Combine(run1, "inits_1.json")); Touch(Path.Combine(run2, "inits_2.json"));
+        Touch(Path.Combine(run1, "AAVSO_Files", "AAVSO_WASP-43b.txt"), early); Touch(Path.Combine(run1, "FinalLightCurve_WASP-43b.png"), early);
+        Touch(Path.Combine(run2, "QuickLook", "FinalLightCurve_HAT-P-32b.png"));
+        Check(ResultsViewModel.LatestReportRun(Path.Combine(work, "save")) == run1, "The newest report's run");
+        var view = new ResultsViewModel();
+        view.ScanOutputFiles(ResultsViewModel.LatestReportRun(Path.Combine(work, "save")));
+        Check(view.ReportFile.Contains("WASP-43b") && view.ImageFile.Contains("WASP-43b"), $"One night's files: {view.ReportFile}, {view.ImageFile}");
+        Check(ResultsViewModel.LatestReportRun(run1) == run1 && ResultsViewModel.LatestReportRun(run2) == run2, "A run folder is its own run");
+
+        // Loading a run's settings and running again puts the new run inside the old one's folder.
+        var inner = Path.Combine(run1, "WASP-43 b_Results1");
+        Touch(Path.Combine(inner, "inits_3.json")); Touch(Path.Combine(inner, "QuickLook", "FinalLightCurve_WASP-43b.png"));
+        Check(ResultsViewModel.TargetFiles(run1, "FinalLightCurve_*.png").SequenceEqual([Path.Combine(run1, "FinalLightCurve_WASP-43b.png")])
+              && ResultsViewModel.TargetFiles(inner, "FinalLightCurve_*.png").Count == 1, "Each run shows its own picture");
+
+        // EXOTIC tries every comparison star first and saves those fits under the final names.
+        var stopped = Dir("stopped");
+        Touch(Path.Combine(stopped, "Diagnostics", "comp1", "FinalLightCurve_WASP-43b.png")); Touch(Path.Combine(stopped, "Diagnostics", "comp1", "FinalParams_WASP-43b.json"));
+        view = new ResultsViewModel();
+        view.ScanOutputFiles(stopped);
+        var realOutput = vmType.GetMethod("HasRealExoticOutput", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Check(!view.ImageFile.Contains("FinalLightCurve"), "A trial fit is not the result: " + view.ImageFile);
+        Check(!(bool)realOutput.Invoke(null, [stopped])!, "A run with trial fits only has produced nothing");
+
+        // A variability-only run without a catalog magnitude has only its differential plot
+        // (the names a real run of EXOTIC 4.3.2 wrote).
+        var sv = Dir("sv");
+        Touch(Path.Combine(sv, "DifferentialMagnitude_WASP-43b_15-December-2026.png"));
+        Touch(Path.Combine(sv, "Stellar_Variability_DifferentialMagnitude.png"));
+        Touch(Path.Combine(sv, "working_artifacts", "Stellar_Variability_DifferentialMagnitude.png"));
+        var svResults = new ResultsViewModel();
+        svResults.ScanOutputFiles(sv, stellarVariabilityOnly: true);
+        Check(svResults.ImageFile.Contains("Stellar_Variability_DifferentialMagnitude"), "Show the differential plot: " + svResults.ImageFile);
+
+        // Python: the versions EXOTIC installs on, both launchers' lists, and a venv's python.exe.
+        foreach (var (python, ok) in new (string?, bool)[] { ("3.11.9", false), ("3.12.10", true), ("3.14.2", true), ("3.15.0", false), (null, false) })
+            Check(PythonInfo.SupportsPrerelease(python) == ok, $"EXOTIC pre-release on Python {python}: {ok}");
+        foreach (var (line, version) in new[] { (@" -V:3.12 *        C:\Python312\python.exe", "3.12"), (@" -V:3.13          C:\Python313\python.exe", "3.13"),
+                                                (@" -3.10-64       C:\ProgramData\anaconda3\python.exe", "3.10"), (@" -3.9-64 *      C:\Py 39\python.exe", "3.9") })
+            Check(ExoticInstallService.ParsePyLauncherLine(line) is { } found && found.Version == version && found.Path.StartsWith(@"C:\") && found.Path.EndsWith("python.exe"), "Launcher line: " + line);
+        Check(ExoticInstallService.ParsePyLauncherLine(@" -V:3.12-32       C:\Python312-32\python.exe") is null && ExoticInstallService.ParsePyLauncherLine("Installed Pythons found by py.exe") is null,
+            "Skip 32-bit installs and headings");
+        if (OperatingSystem.IsWindows())
+        {
+            Touch(Path.Combine(work, "venv", "Scripts", "exotic.exe")); Touch(Path.Combine(work, "venv", "Scripts", "python.exe"));
+            Check(ExoticRuntimeService.DerivePythonExe(Path.Combine(work, "venv", "Scripts", "exotic.exe")) == Path.Combine(work, "venv", "Scripts", "python.exe"), "exotic.exe in a venv has python.exe beside it");
+        }
+
+        // A program that says a lot on stderr doesn't hang the setup page.
+        var capture = (Task<string>)typeof(ExoticInstallService).GetMethod("RunCaptureAsync", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, OperatingSystem.IsWindows()
+            ? ["cmd.exe", "/d /c \"(for /L %i in (1,1,400) do @echo a line of about forty characters, no. %i 1>&2) & echo done\"", CancellationToken.None]
+            : ["/bin/sh", "-c \"i=0; while [ $i -lt 4000 ]; do echo a line of about forty characters 1>&2; i=$((i+1)); done; echo done\"", CancellationToken.None])!;
+        Check(capture.Wait(TimeSpan.FromSeconds(20)) && capture.Result.Trim() == "done", "Read a program's output while it fills stderr");
+
+        // Limb darkening: names with a dot on every PC, and only files the server has.
+        var culture = System.Globalization.CultureInfo.CurrentCulture;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = new("de-DE");
+            var needed = ExoticInstallService.ComputeNeededLdtkFiles(4400, 200, 4.646, 0.05, -0.05, 0.17);
+            Check(needed.All(f => !f.FileName.Contains(',') && !f.ZDir.Contains(',')), "ldtk file names on a PC with a decimal comma: " + needed[0].FileName);
+            var server = needed.Skip(1).GroupBy(f => f.ZDir).ToDictionary(g => g.Key, g => g.Select(f => (f.FileName, 1L)).Append(("lte99999-9.99-9.9.fits", 1L)).ToList());
+            var wanted = ExoticInstallService.LdtkFilesOnServer(needed, server);
+            Check(wanted.Sum(z => z.Value.Count) == needed.Count - 1 && !wanted.Any(z => z.Value.Any(f => f.Name == needed[0].FileName)), "Leave out what the PHOENIX grid doesn't have");
+        }
+        finally { System.Globalization.CultureInfo.CurrentCulture = culture; }
+    }
+    finally { Directory.Delete(work, true); }
+    Console.WriteLine("EXOTIC 4.3.2 run and setup checks passed.");
+}
+
+// ── While EXOTIC runs: its output, questions, failures, Cancel ───────────────────────────────
+{
+    var launch = vmType.GetMethod("LaunchExoticAsync", fields)!;
+    var self = Path.Combine(AppContext.BaseDirectory, "TransitLab.RegressionTests" + (OperatingSystem.IsWindows() ? ".exe" : ""));
+    var work = Path.Combine(Path.GetTempPath(), "tl-run-test-" + Guid.NewGuid().ToString("N"));
+    string Dir(params string[] parts) => Directory.CreateDirectory(Path.Combine([work, .. parts])).FullName;
+    var sessionLog = typeof(SessionLogService).GetField("_logPath", BindingFlags.NonPublic | BindingFlags.Static)!;
+    var dialogs = new List<string>();
+    vmType.GetField("<Observation>k__BackingField", fields)!.SetValue(mainVm, new ObservationViewModel());
+    vmType.GetField("<EquipmentTarget>k__BackingField", fields)!.SetValue(mainVm, new EquipmentTargetViewModel { TargetXY = "[445, 232]" });
+    vmType.GetField("_runStopwatch", fields)!.SetValue(mainVm, new System.Diagnostics.Stopwatch());
+    mainVm.ShowErrorFunc = (title, _) => { dialogs.Add(title); return Task.CompletedTask; };
+
+    // One run with PlayExotic (top of this file) in EXOTIC's place. Returns the Results tab's log.
+    string Run(string what, Action<ResultsViewModel>? meanwhile = null, string exotic = "4.3.2.dev266", params string[] steps)
+    {
+        var dir = Dir(what);
+        var inits = Path.Combine(dir, what + ".json");
+        File.WriteAllLines(inits, steps);
+        var view = new ResultsViewModel();
+        vmType.GetField("<Results>k__BackingField", fields)!.SetValue(mainVm, view);
+        sessionLog.SetValue(null, Path.Combine(dir, "session.log"));
+        Finish((Task)launch.Invoke(mainVm, [inits, false, "-ql", new ExoticRuntime(self, null, exotic)])!, () => meanwhile?.Invoke(view));
+        Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        Check(!mainVm.IsExoticRunning && !view.IsExoticRunning && mainVm.ExoticStatusText == "", $"{what}: nothing is shown as running afterwards");
+        return view.GetLogText();
+    }
+    void Cancel() => vmType.GetMethod("CancelExotic", fields)!.Invoke(mainVm, null);
+
+    try
+    {
+        var log = Run("talk", view =>
+        {
+            if (!view.IsPromptActive) return;
+            view.PromptInput = "Föhn wind, 12°C";
+            view.SendPromptCommand.Execute(null);
+        });
+        Check(log.Contains("Line one\nWarning: line two\nThinking - ... \nThinking ... DONE!\nYour notes: \nAnswer: Föhn wind, 12°C\n"),
+              "Show Windows line ends as single lines, the spinner in place, no colour codes, and send answers as typed:\n" + log);
+        var session = File.ReadAllText(Path.Combine(work, "talk", "session.log"));
+        Check(session.Contains("[EXOTIC] Line one") && session.Contains("[EXOTIC] Warning: line two") && !session.Contains("Thinking -"),
+              "The session log has what EXOTIC printed, without the spinner:\n" + session);
+
+        log = Run("target", _ => mainVm.EquipmentTarget.TargetXY = "[1, 2]");   // the user goes on to the next night
+        Check(log.Contains("Answer: n\n") && log.Contains("Target X,Y [445, 232]") && log.Contains("expects your target at [378.2, 229.7]"),
+              "Say it when EXOTIC finds the target elsewhere:\n" + log);
+
+        foreach (var (what, cause) in new[] { ("pool", "concurrent.futures.process.BrokenProcessPool: A process ended abruptly"), ("memory", "MemoryError"),
+                                              ("stop", "Error: every comparison star was rejected.") })
+        {
+            log = Run(what);
+            Check(log.Contains("Likely cause: " + cause + "\n") || log.Contains("Likely cause (from EXOTIC's own run log): " + cause + "\n"),
+                  $"{what}: name what stopped EXOTIC:\n" + log);
+            Check(!log.Contains("expects your target"), "That was the other run's:\n" + log);
+        }
+        log = Run("crash-4.3.1", exotic: "4.3.1");
+        Check(log.Contains("Likely cause: ValueError: cannot reshape array of size 161280 into shape (500,650)\n"), "4.3.1: name what stopped EXOTIC:\n" + log);
+        log = Run("stop-4.3.1", exotic: "4.3.1");
+        Check(log.Contains("exotic.log") && !log.Contains("Likely cause"), "What numba writes isn't the cause:\n" + log);
+
+        Run("damaged-image");
+        Check(dialogs.Count == 0, "A damaged image is not a limb-darkening cache problem");
+        Run("damaged-cache");
+        Check(dialogs.SequenceEqual(["Limb-Darkening Cache Corrupted"]), "A damaged limb-darkening file is: " + string.Join(", ", dialogs));
+
+        int worker = 0;
+        log = Run("workers", view =>
+        {
+            if (worker != 0 || System.Text.RegularExpressions.Regex.Match(view.GetLogText(), @"worker (\d+)") is not { Success: true } m) return;
+            worker = int.Parse(m.Groups[1].Value);
+            Cancel();
+        });
+        Check(log.Contains("EXOTIC run cancelled.") && !log.Contains("exited with code"), "Cancel is reported as cancelled:\n" + log);
+        bool Alive()
+        {
+            try { using var p = System.Diagnostics.Process.GetProcessById(worker); return !p.HasExited; }
+            // gone; or Windows has given its number to a program that this one may not look at
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { return false; }
+        }
+        for (int i = 0; i < 50 && Alive(); i++) Thread.Sleep(100);
+        Check(!Alive(), "Cancel ends EXOTIC's worker processes too");
+
+        // Neither ldtk's FTP server nor the first mirror answers. TransitLab gets the models from the second one and
+        // starts EXOTIC again, all as one run; Cancel ends it at any point, and leaves no half of a file for ldtk.
+        var ldtk = Environment.GetEnvironmentVariable("LDTK_ROOT")!; var savedList = Path.Combine(ldtk, "server_file_list_vis-lowres.pkl");
+        void NoLdtkFiles() { if (Directory.Exists(ldtk)) Directory.Delete(ldtk, true); }
+        string[] Models() => Directory.Exists(ldtk) ? Directory.GetFiles(Path.Combine(ldtk, "cache_vis-lowres"), "*", SearchOption.AllDirectories) : [];
+        bool WholeList() => System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string[]>>(File.ReadAllText(savedList))!.Sum(z => z.Value.Length) == 7260;
+        mainVm.EquipmentTarget.Teff = "4400"; mainVm.EquipmentTarget.Logg = "4.646"; mainVm.EquipmentTarget.Metallicity = "-0.05";
+        NoLdtkFiles();
+        bool running = true; int toFirst = 0;
+        CannedWeb Mirrors() => new CannedWeb(url => { running &= mainVm.IsExoticRunning; if (url.Contains("nextastro")) return "a model"; toFirst++; return null; }).InPlaceOf(typeof(ExoticInstallService));
+        Mirrors();
+        log = Run("no-ftp");
+        Check(log.Contains("Limb darkening done\n") && !log.Contains("incomplete") && Models().Length > 0 && Models().All(f => f.EndsWith(".fits") && File.ReadAllText(f) == "a model") && WholeList(), $"The second mirror's {Models().Length} models and the whole list:\n{log}");
+        Check(running && toFirst < 10, $"It is one run ({running}), and doesn't try the first mirror for each file ({toFirst} times)");
+        NoLdtkFiles();
+        Mirrors().Halfway = Cancel;
+        log = Run("no-ftp");
+        Check(log.Contains("EXOTIC run cancelled.") && !log.Contains("Retrying") && Models().Length == 0, $"Cancelled while it gets the models, with {Models().Length} left:\n{log}");
+
+        // A run that got past a network problem by itself needs no second one.
+        log = Run("steps", steps: ["  File \"C:\\env\\Lib\\site-packages\\ldtk\\client.py\", line 1, in __init__", "TimeoutError: timed out", "Now from a mirror"]);
+        Check(log.Contains("Now from a mirror") && !log.Contains("Fetching"), "It succeeded:\n" + log);
+
+        // TransitLab 2 saved lists with one star's files. The next run gets the whole list, and
+        // later ones leave it alone.
+        NoLdtkFiles(); Directory.CreateDirectory(ldtk); File.WriteAllText(savedList, "{}");
+        log = Run("steps");
+        Check(log.Contains("list of limb-darkening files is incomplete") && WholeList(), "Complete a short list:\n" + log);
+        Check(!Run("steps").Contains("incomplete"), "The whole list is whole");
+        File.WriteAllText(Path.Combine(ldtk, "notes.txt"), "");
+        Finish(ExoticInstallService.ClearLdtkCacheAsync());
+        Run("steps");
+        Check(Directory.GetFileSystemEntries(ldtk).Select(Path.GetFileName).SequenceEqual(["notes.txt"]), "Clearing the cache takes ldtk's files only, and without a list ldtk makes its own");
+        NoLdtkFiles();
+
+        // Field Scan calibrates with one run's masters: the last run's that succeeded and had some.
+        var lights = Dir("lights"); var masters = Path.Combine(lights, "_exotic_masters");
+        mainVm.Observation.FitsDir = lights;
+        string Writes(string master) => "write " + Path.Combine(lights, master);
+        string Kept() => string.Join(" ", Directory.GetFiles(masters).Select(Path.GetFileName).Order());
+        File.WriteAllText(Path.Combine(lights, "light_1.fits"), ""); File.WriteAllText(Path.Combine(lights, "MasterBias.fits"), "");
+        log = Run("steps", steps: ["list " + lights, "exit 1"]);
+        Check(log.Contains("In the folder: light_1.fits.") && Kept() == "MasterBias.fits", $"A master that lay among the lights is no light: {Kept()}\n{log}");
+        var saved = Dir("save"); var ready = Path.Combine(Dir("flats"), "MasterFlat.fits"); File.WriteAllText(ready, "");
+        foreach (var (what, exotic, kept, steps) in new[]
+        {
+            ("with darks and flats", "4.3.2.dev266", "MasterDark.fits MasterFlat.fits", new[] { Writes("MasterDark.fits"), Writes("MasterFlat.fits") }),
+            ("without flats",        "4.3.2.dev266", "MasterDark.fits",                 [Writes("MasterDark.fits")]),
+            ("that stopped",         "4.3.2.dev266", "MasterDark.fits",                 [Writes("MasterFlat.fits"), "exit 1"]),
+            ("of 4.3.1",             "4.3.1",        "MasterDark.fits",                 []),
+            ("with a ready flat",    "4.3.2.dev266", "MasterDark.fits MasterFlat.fits", [Writes("MasterDark.fits"), $"[12:00] Using existing master flat from {ready}; raw calibration frames will not be rebuilt."]),
+            ("with the kept dark",   "4.3.2.dev266", "MasterDark.fits",                 [$"[12:00] Using existing master dark from {Path.Combine(masters, "MasterDark.fits")}; raw calibration frames will not be rebuilt."]),
+        })
+        {
+            mainVm.Observation.FitsDir = lights;
+            Run("steps", _ => mainVm.Observation.FitsDir = saved, exotic, steps);   // the user goes on to the next night
+            Check(Kept() == kept && Directory.GetFiles(lights).Length == 1 && File.Exists(ready), $"Masters after a run {what}: {Kept()}; the lights folder: {string.Join(" ", Directory.GetFiles(lights))}");
+        }
+
+        // The save folder's are used only for lights that TransitLab never kept any for.
+        var calibrate = typeof(FieldScanService).GetMethod("LoadCalibration", BindingFlags.NonPublic | BindingFlags.Static)!;
+        string Calibration(string lightsDir)
+        {
+            object?[] call = [new FieldScanService.Options(lightsDir, saved, [], 0, 0), Header(), "light_1.fits", 4, 4, null, null];
+            calibrate.Invoke(null, call);
+            return $"{call[5]}{call[6]}";
+        }
+        foreach (var file in Directory.GetFiles(masters)) File.Delete(file);
+        WriteFits(Path.Combine(saved, "MasterFlat.fits")); WriteFits(Path.Combine(masters, "MasterDark.fits.fz"));
+        Check(Calibration(lights) == "EXOTIC's master dark from _exotic_masters", Calibration(lights));
+        Check(Calibration(Dir("other lights")) == "EXOTIC's master flat from save", Calibration(Dir("other lights")));
+
+        // Closing TransitLab during a run, or during the import of a report, ends EXOTIC and leaves the user's folders
+        // and frames as they were. From the click on, nothing else starts EXOTIC or takes its files away.
+        var asked = new List<string>(); var goOn = false;
+        mainVm.ShowInfoFunc = (title, _) => { asked.Add(title); return Task.CompletedTask; };
+        mainVm.ShowConfirmFunc = (title, _) => { asked.Add(title); return Task.FromResult(goOn && title == "Excluded Frames"); };
+        var frames = new FrameAnalysisViewModel(); var excluded = Path.Combine(lights, "light_2.fits");
+        File.WriteAllText(excluded, "");
+        frames.Frames.Add(new TransitLab.Models.FrameEntry { Path = excluded, Filename = "light_2.fits", IsExcluded = true });
+        foreach (var (property, value) in new (string, object)[] { ("FrameAnalysis", frames), ("MObs", new MObsViewModel()), ("Automation", new AutomationViewModel()),
+                                                                   ("RecentSessions", new System.Collections.ObjectModel.ObservableCollection<SessionRecord>()) })
+            vmType.GetField($"<{property}>k__BackingField", fields)!.SetValue(mainVm, value);
+        var report = Path.Combine(Dir("a report"), "AAVSO_WASP-43b.txt");
+        File.WriteAllLines(report, ["#TYPE=EXOPLANET", "#EXOPLANET_NAME=WASP-43 b", "#STAR_NAME=WASP-43", "#FILTER=V", "#OBSLAT=+31.68", "#OBSLON=-110.88", "#OBSELEV=1268.0",
+            "#PRIORS-XC={\"Period\":{\"value\":\"0.813\"},\"Rp/R*\":{\"value\":\"0.159\"},\"a/R*\":{\"value\":\"4.867\"},\"inc\":{\"value\":\"82.11\"},\"ecc\":{\"value\":\"0.0\"}}",
+            "#RESULTS-XC={\"Tc\":{\"value\":\"2461389.94992\"}}"]);
+        mainVm.OpenAavsoFilePickerFunc = _ => Task.FromResult<string?>(report);
+        new CannedWeb(_ => """[{"pl_name":"WASP-43 b","pl_orbper":0.8135,"pl_tranmid":2457650.409087}]""").InPlaceOf(typeof(NeaService));
+        config.PythonExePath = self;
+        Environment.SetEnvironmentVariable("TL_TEST_EXOTIC_VERSION", "4.3.2.dev266+g139833d6b.d20261223");
+        var ob = mainVm.Observation; var et = mainVm.EquipmentTarget;
+        ob.FitsDir = lights; ob.SaveDir = saved; ob.ObsDate = "23-December-2026"; ob.Latitude = "+31.68"; ob.Longitude = "-110.88";
+        et.PlanetName = "WASP-43 b"; et.HostStarName = "WASP-43"; et.TargetRa = "154.9"; et.TargetDec = "-9.8"; et.OrbitalPeriod = "0.8135"; et.MidTransitTime = "2457650.409"; et.RpRs = "0.159"; et.ARs = "4.867"; et.Inclination = "82.11";
+        et.CameraType = "CCD"; et.Binning = "1x1"; et.Filter = "V"; et.FilterMin = "502.8"; et.FilterMax = "586.8"; et.PixelScale = "5.2"; et.TargetXY = "[445, 232]"; et.CompXY = "[[1, 2]]";
+        Environment.SetEnvironmentVariable("TL_TEST_EXOTIC_RUN", "steps");   // the inits file as it is: nothing in it is a step
+        Finish(mainVm.SaveAndRunCommand.ExecuteAsync(null));
+        Check(asked is ["Excluded Frames"] && ob.SaveDir == saved, $"Called off when asked about the excluded frame: {string.Join(", ", asked)}; {ob.SaveDir}");
+        goOn = true;
+        Finish(mainVm.SaveAndRunCommand.ExecuteAsync(null), () => { if (ob.SaveDir != saved) ob.SaveDir = lights; });
+        Check(ob.SaveDir == lights, "A night loaded during the run keeps its own folder: " + ob.SaveDir);
+        ob.SaveDir = saved;
+        Environment.SetEnvironmentVariable("TL_TEST_EXOTIC_RUN", "workers");
+        foreach (var (what, command, runs) in new (string, CommunityToolkit.Mvvm.Input.IAsyncRelayCommand, string)[]
+                 { ("Save & Run", mainVm.SaveAndRunCommand, saved), ("Import AAVSO Report", mainVm.ImportAavsoReportCommand, Path.GetDirectoryName(report)!) })
+        {
+            var view = new ResultsViewModel();
+            vmType.GetField("<Results>k__BackingField", fields)!.SetValue(mainVm, view);
+            worker = 0; var during = "";
+            asked.Clear(); dialogs.Clear();
+            mainVm.ShowErrorFunc = (title, text) => { dialogs.Add($"{title}: {text}"); return Task.CompletedTask; };
+            var run = command.ExecuteAsync(null);
+            Check(!mainVm.IsExoticRunning, $"{what}: EXOTIC isn't running yet");
+            Finish(mainVm.ClearLdtkCacheCommand.ExecuteAsync(null));
+            Check(asked is ["EXOTIC Is Running", ..], $"{what}: the cache has to wait from the click on: {string.Join(", ", asked)}");
+            Finish(run, () =>
+            {
+                if (worker != 0 || System.Text.RegularExpressions.Regex.Match(view.GetLogText(), @"worker (\d+)") is not { Success: true } m) return;
+                worker = int.Parse(m.Groups[1].Value);
+                during = $"{Path.GetDirectoryName(ob.SaveDir)}, {File.Exists(excluded)}";
+                mainVm.SaveOnExit();
+            });
+            Check(during == $"{runs}, {what[0] == 'I'}", $"{what}: during the run its own folder, and no excluded frame: {during} {string.Join(", ", dialogs)}\n{view.GetLogText()}");
+            Check(ob.SaveDir == saved && config.LastUi.SaveDir == saved && File.Exists(excluded), $"{what}: afterwards the user's: {ob.SaveDir}, saved as {config.LastUi.SaveDir}, the excluded frame: {File.Exists(excluded)}");
+            for (int i = 0; i < 50 && Alive(); i++) Thread.Sleep(100);
+            Check(!Alive(), $"{what}: closing ends EXOTIC");
+        }
+        Environment.SetEnvironmentVariable("TL_TEST_EXOTIC_RUN", null);
+
+        mainVm.OpenAavsoFilePickerFunc = _ => { asked.Add("which report"); return Task.FromResult<string?>(null); };
+        mainVm.ShowConfirmFunc = (_, _) => { asked.Add("clear"); return Task.FromResult(false); };
+        foreach (var isRunning in new[] { true, false })
+        {
+            asked.Clear();
+            vmType.GetField("isExoticRunning", fields)!.SetValue(mainVm, isRunning);
+            Finish(mainVm.ImportAavsoReportCommand.ExecuteAsync(null));
+            Finish(mainVm.ClearLdtkCacheCommand.ExecuteAsync(null));
+            Check(asked.SequenceEqual(isRunning ? ["EXOTIC Is Running", "EXOTIC Is Running"] : ["which report", "clear"]), $"Import a report and clear the cache {(isRunning ? "during" : "without")} a run: {string.Join(", ", asked)}");
+        }
+    }
+    finally { sessionLog.SetValue(null, ""); Directory.Delete(work, true); }
+    Console.WriteLine("EXOTIC run handling checks passed.");
+}
 
 // "Debayer color-camera frames with: EXOTIC" — staging, fallback and inits (temp dirs only).
 static void WriteFits(string path, params (string Key, string Value)[] extra)
@@ -555,6 +1287,8 @@ finally
           "AAVSO log: what kind of login it was, never the address");
     Check(AavsoExositeService.Redact("code", "x1") == "[present]" && AavsoExositeService.Redact("id_token", "eyJ") == "[present]" && AavsoExositeService.Redact("state", "") == "[missing]"
           && AavsoExositeService.Redact("site", "12") == "12", "AAVSO log: one-time codes hidden, ordinary fields unchanged");
+    var address = AavsoExositeService.RedactUrl("https://apps.aavso.org/callback?code=abc&state=s%3D1&next=/exosite/submit#id_token=eyJ");
+    Check(address == "https://apps.aavso.org/callback?code=[present]&state=[present]&next=/exosite/submit#id_token=[present]", "AAVSO log: web addresses without one-time codes: " + address);
     Check(AavsoExositeService.EntryKind("me@example.com") == "email" && AavsoExositeService.EntryKind("ATRA") == "username (no @)", "AAVSO log: entry kind");
     var page = "<html><head><title>Log in | AAVSO</title></head><body><input type=hidden name=csrfmiddlewaretoken value=SECRETTOKEN>" +
                "<div role=\"alert\">  Something   went wrong </div><span class=\"ulp-input-error-message\">Wrong email or password</span>" +
@@ -619,7 +1353,85 @@ finally
     var behind = new ExoticPrereleaseCheckService.CheckResult(ExoticPrereleaseCheckService.State.Behind, "a1b2c3d4e5", new DateTime(2026, 12, 20), 7);
     Check(ExoticPrereleaseCheckService.Describe(behind) == "Your EXOTIC pre-release is 7 commits behind the latest dev branch (latest: 2026-12-20).",
           "pre-release check: behind message");
+
+    // The notice is about the EXOTIC in use, and Update waits for a run to end.
+    void Set(string field, object? value) => vmType.GetField(field, fields)!.SetValue(mainVm, value);
+    var refresh = vmType.GetMethod("ShowExoticPrereleaseNotice", fields)!;
+    bool Shown(string active, ExoticPrereleaseCheckService.State state)
+    {
+        Set("_activeExoticVersion", active);
+        Set("_exoticPrereleaseAnswer", ("4.3.2.dev1+gabcdef1", new ExoticPrereleaseCheckService.CheckResult(state, "feed123", null, 3)));
+        refresh.Invoke(mainVm, null);
+        return mainVm.IsExoticPrereleaseNoticeVisible;
+    }
+    Set("_cfg", new AppConfig());
+    Check(!Shown("4.3.2.dev1+gabcdef1", ExoticPrereleaseCheckService.State.UpToDate), "pre-release notice: none when up to date");
+    Check(Shown("4.3.2.dev1+gabcdef1", ExoticPrereleaseCheckService.State.Behind) && mainVm.ExoticPrereleaseNoticeText.Contains("3 commits behind"), "pre-release notice: behind");
+    Check(!Shown("4.3.1", ExoticPrereleaseCheckService.State.Behind), "pre-release notice: not while Stable is in use");
+    Check(Shown("4.3.2.dev1+gabcdef1", ExoticPrereleaseCheckService.State.NotOnBranch) && mainVm.ExoticPrereleaseNoticeText.Contains("not from the current pre-release branch"),
+          "pre-release notice: the branch was rewritten");
+    Check(!Shown("4.3.2.dev1+gabcdef1", ExoticPrereleaseCheckService.State.OwnBuild), "pre-release notice: none about a developer's own build");
+    mainVm.HideExoticPrereleaseNoticeCommand.Execute(null);
+    refresh.Invoke(mainVm, null);
+    Check(!mainVm.IsExoticPrereleaseNoticeVisible, "pre-release notice: Not now holds for the session");
+    Shown("4.3.2.dev1+gabcdef1", ExoticPrereleaseCheckService.State.Behind);
+
+    var updated = false;
+    var told = new List<string>();
+    mainVm.UpdateExoticPrereleaseFunc = () => { updated = true; return Task.CompletedTask; };
+    mainVm.ShowInfoFunc = (title, _) => { told.Add(title); return Task.CompletedTask; };
+    mainVm.IsExoticRunning = true;
+    mainVm.UpdateExoticPrereleaseCommand.Execute(null);
+    Check(!updated && told.SequenceEqual(["EXOTIC Is Running"]) && mainVm.IsExoticPrereleaseNoticeVisible, "pre-release notice: no update under a running EXOTIC");
+    mainVm.IsExoticRunning = false;
+    mainVm.UpdateExoticPrereleaseCommand.Execute(null);
+    Check(updated && !mainVm.IsExoticPrereleaseNoticeVisible, "pre-release notice: Update works once the run has ended");
+
+    // TransitLab's own update closes it, so it waits as well, for the Archive tab too.
+    Set("<Archive>k__BackingField", new ArchiveViewModel());
+    Set("_pendingInstallerUpdate", new UpdateInfo("99.0.0", "setup.exe", "http://localhost:1/setup.exe"));
+    mainVm.IsUpdateAvailable = true;
+    foreach (var (exotic, archive) in new[] { (true, false), (false, true) })
+    {
+        told.Clear();
+        mainVm.IsExoticRunning = exotic; mainVm.Archive.IsRunning = archive;
+        mainVm.SelfUpdateNowCommand.Execute(null);
+        Check(told is [var title] && title.Contains(exotic ? "EXOTIC" : "Archive") && mainVm is { IsUpdateAvailable: true, IsUpdateDownloading: false },
+              $"update of TransitLab: no download during {(exotic ? "an EXOTIC run" : "an archive")}: {string.Join(", ", told)}");
+    }
+    mainVm.IsExoticRunning = false; mainVm.Archive.IsRunning = false; mainVm.IsUpdateAvailable = false;
+
+    // Python & EXOTIC Setup leaves the installs alone while EXOTIC runs.
+    var environment = Directory.CreateTempSubdirectory("tl-setup-test-").FullName;
+    var running = true;
+    var asked = 0;
+    var setup = new ExoticSetupViewModel { IsExoticRunningFunc = () => running, ShowConfirmAsync = (_, _) => { asked++; return Task.FromResult(false); }, BranchUrl = "x" };
+    foreach (var name in new[] { "_pythonExe", "_prereleasePythonBaseExe", "_stableVenvPath", "_prereleaseVenvPath" })
+        typeof(ExoticSetupViewModel).GetField(name, fields)!.SetValue(setup, environment);
+    setup.InstallStableCommand.Execute(null);
+    setup.InstallBranchCommand.Execute(null);
+    setup.RemoveStableCommand.Execute(null);
+    setup.RemovePrereleaseCommand.Execute(null);
+    Check(asked == 0 && Directory.Exists(environment) && setup.HeadlineText.StartsWith("EXOTIC is running."), "Setup during a run: nothing is installed or removed");
+    running = false;
+    setup.InstallStableCommand.Execute(null);
+    setup.RemovePrereleaseCommand.Execute(null);
+    Check(asked == 1 && !Directory.Exists(environment), "Setup without a run: works as before");
     Console.WriteLine("EXOTIC pre-release check checks passed.");
+}
+
+// The diagnostics log gets lines from several threads at once: a solver's warnings, downloads, the UI.
+{
+    var log = Path.GetTempFileName();
+    var path = typeof(SessionLogService).GetField("_logPath", BindingFlags.NonPublic | BindingFlags.Static)!;
+    var before = path.GetValue(null);
+    path.SetValue(null, log);
+    Parallel.For(0, 8, thread => { for (int i = 0; i < 100; i++) SessionLogService.Write($"line {thread}-{i}"); });
+    path.SetValue(null, before);
+    var lines = File.ReadAllLines(log).Length;
+    File.Delete(log);
+    Check(lines == 800, $"Diagnostics log: every line of 8 threads is there ({lines} of 800)");
+    Console.WriteLine("Diagnostics log checks passed.");
 }
 
 // Issue #95: Bayer pattern — header keywords and the pixel check, on synthetic mosaics.
@@ -691,6 +1503,71 @@ finally
     var faint = Mosaic("GBRG", 240, 320, 0, 0, false, scale: 0.02);
     var df = BayerPatternService.Decide("GBRG", 0, 0, null, 240, faint);
     Check(df.Pattern == "GBRG" && df.Warning is null, $"Bayer: faint frame isn't flipped ({df.Source})");
+
+    // A 12-bit camera stored in 16 bits counts in steps of 16. Its sky (offset 500, level 900) comes with red = blue
+    // but for `redMinusBlue`, and with greens that differ by 0.7%, as they do in real sensors.
+    float[,] Sky12Bit(string sensorPat, double redMinusBlue, int seed)
+    {
+        var rnd = new Random(seed);
+        double Gauss() => Math.Sqrt(-2 * Math.Log(1 - rnd.NextDouble())) * Math.Cos(2 * Math.PI * rnd.NextDouble());
+        double rb = 0.6 + 0.6 * rnd.NextDouble();
+        var a = new float[400, 600];
+        for (int y = 0; y < 400; y++)
+            for (int x = 0; x < 600; x++)
+            {
+                int site = (y % 2) * 2 + x % 2;
+                char c = sensorPat[site];
+                double f = c == 'R' ? rb + redMinusBlue / 2 : c == 'B' ? rb - redMinusBlue / 2 : site < 2 ? 1.0035 : 0.9965;
+                double e = 900 * f * (0.85 + 0.3 * x / 600) / 16;                         // electrons, one per step of 16
+                e += Math.Sqrt(e + 1.5 * 1.5) * Gauss();
+                a[y, x] = (float)(Math.Round((500 + 16 * e) / 16) * 16);
+            }
+        return a;
+    }
+    int flipped = 0, corrected = 0;
+    for (int seed = 0; seed < 40; seed++)
+    {
+        var pat = BayerPatternService.Patterns[seed % 4];
+        if (BayerPatternService.Decide(pat, 0, 0, null, 400, Sky12Bit(pat, 0, seed)).Pattern != pat) flipped++;
+        if (BayerPatternService.Decide(BayerPatternService.Shift(pat, 1, 0), 0, 0, null, 400, Sky12Bit(pat, 0.5, seed)) is
+            { Warning: not null } d2 && BayerPatternService.GreenDiagonal(d2.Pattern) == BayerPatternService.GreenDiagonal(pat)) corrected++;
+    }
+    Check(flipped == 0, $"Bayer: a correct header is never overruled when red equals blue ({flipped} of 40 were)");
+    Check(corrected == 40, $"Bayer: a wrong header is still corrected on a sky with color ({corrected}/40)");
+
+    // Darks hold no color, only a faint odd/even pattern from the readout: never a reason to doubt the header.
+    int doubted = 0;
+    for (int seed = 0; seed < 20; seed++)
+    {
+        var rnd = new Random(seed);
+        var a = new float[400, 600];
+        for (int y = 0; y < 400; y++)
+            for (int x = 0; x < 600; x++) a[y, x] = (float)Math.Round(500 + (y % 2 + x % 2) * 1.5 + (rnd.NextDouble() - 0.5) * 24);
+        if (BayerPatternService.Decide(BayerPatternService.Patterns[seed % 4], 0, 0, null, 400, a).Warning is not null) doubted++;
+    }
+    Check(doubted == 0, $"Bayer: a dark's readout pattern isn't taken for color ({doubted} of 20 were)");
+
+    // A faint sky over a high offset (300 over 1000): the color is a small part of the level, but clear enough.
+    // A nearly gray one, whose greens differ by 1.5%, isn't.
+    float[,] FaintSky(double red, double blue, double greens, int seed)
+    {
+        var rnd = new Random(seed);
+        var a = new float[400, 600];
+        for (int y = 0; y < 400; y++)
+            for (int x = 0; x < 600; x++)
+            {
+                double e = 300 * (x % 2 == y % 2 ? (y % 2 == 0 ? red : blue) : y % 2 == 0 ? 1 + greens / 2 : 1 - greens / 2);
+                a[y, x] = (float)Math.Round(1000 + e + Math.Sqrt(e + 9) * Math.Sqrt(-2 * Math.Log(1 - rnd.NextDouble())) * Math.Cos(2 * Math.PI * rnd.NextDouble()));
+            }
+        return a;
+    }
+    int found = 0, overruled = 0;
+    for (int seed = 0; seed < 20; seed++)
+    {
+        if (BayerPatternService.Decide("GRBG", 0, 0, null, 400, FaintSky(0.5, 0.65, 0.007, seed)) is { Pattern: "RGGB" or "BGGR", Warning: not null }) found++;
+        if (BayerPatternService.Decide("RGGB", 0, 0, null, 400, FaintSky(0.9, 0.9, 0.015, seed)).Pattern != "RGGB") overruled++;
+    }
+    Check(found == 20 && overruled == 0, $"Bayer: a faint sky over a high offset still shows a wrong header ({found} of 20), and a gray one overrules none ({overruled} of 20 did)");
     Console.WriteLine("Bayer pattern checks passed.");
 }
 
