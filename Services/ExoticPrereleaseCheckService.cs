@@ -19,7 +19,7 @@ public static class ExoticPrereleaseCheckService
     public const string Repo   = "rzellem/EXOTIC";
     public const string Branch = ExoticInstallService.PrereleaseBranchName;
 
-    public enum State { UpToDate, Behind, NotOnBranch, CouldNotCheck }
+    public enum State { UpToDate, Behind, NotOnBranch, OwnBuild, CouldNotCheck }
 
     public record CheckResult(State State, string HeadSha = "", DateTime? HeadDateUtc = null,
                               int CommitsBehind = 0, string Message = "")
@@ -71,7 +71,7 @@ public static class ExoticPrereleaseCheckService
             // compare/<installed>...<head>: "ahead" = the branch has commits the install lacks.
             using var resp = await Http.GetAsync($"https://api.github.com/repos/{Repo}/compare/{hash}...{sha}", ct);
             if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
-                return new CheckResult(State.NotOnBranch, sha, date, Message: "the installed commit isn't on GitHub");
+                return new CheckResult(State.OwnBuild, sha, date);
             resp.EnsureSuccessStatusCode();
             var cmp = JsonNode.Parse(await resp.Content.ReadAsStringAsync(ct));
             var status = cmp?["status"]?.GetValue<string>() ?? "";
@@ -106,6 +106,7 @@ public static class ExoticPrereleaseCheckService
         State.Behind      => $"Your EXOTIC pre-release is {r.CommitsBehind} commit{(r.CommitsBehind == 1 ? "" : "s")} behind the latest dev branch" +
                              (r.HeadDateUtc is { } d1 ? $" (latest: {d1:yyyy-MM-dd})." : "."),
         State.NotOnBranch => "The installed EXOTIC pre-release build is not from the current pre-release branch.",
+        State.OwnBuild    => "The installed EXOTIC pre-release is a build of your own: its commit isn't on GitHub.",
         _                 => $"Couldn't check for an EXOTIC pre-release update: {r.Message}",
     };
 }

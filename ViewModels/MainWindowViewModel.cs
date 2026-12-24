@@ -446,6 +446,8 @@ public partial class MainWindowViewModel : ViewModelBase
     private string? _activeExoticVersion;
     private string  _exoticPrereleaseNoticeSha = "";
     private int     _exoticPrereleaseCheckRunning;
+    // This session's last answer from GitHub, and the EXOTIC version it is about.
+    private (string Version, ExoticPrereleaseCheckService.CheckResult Result)? _exoticPrereleaseAnswer;
 
     /// <summary>Set by the main window: opens Python &amp; EXOTIC Setup and reinstalls the pre-release from its branch.</summary>
     public Func<Task>? UpdateExoticPrereleaseFunc { get; set; }
@@ -458,7 +460,8 @@ public partial class MainWindowViewModel : ViewModelBase
     private async Task CheckExoticPrereleaseAsync()
     {
         var version = _activeExoticVersion;
-        if (!ExoticPrereleaseCheckService.IsPrerelease(version)) { IsExoticPrereleaseNoticeVisible = false; return; }
+        ShowExoticPrereleaseNotice();
+        if (!ExoticPrereleaseCheckService.IsPrerelease(version)) return;
 
         var pre = _cfg.ExoticEnvironments.FirstOrDefault(e => e.Name == "Pre-release");
         var src = pre?.SourceBranchUrl;
@@ -484,16 +487,27 @@ public partial class MainWindowViewModel : ViewModelBase
             _cfg.ExoticPrereleaseLastCheckedVersion = version!;
             ConfigService.Save(_cfg);
 
-            if (r.State == ExoticPrereleaseCheckService.State.Behind && r.HeadSha != _cfg.ExoticPrereleaseDismissedSha)
-            {
-                _exoticPrereleaseNoticeSha       = r.HeadSha;
-                ExoticPrereleaseNoticeText       = ExoticPrereleaseCheckService.Describe(r) + " Update?";
-                IsExoticPrereleaseNoticeVisible  = true;
-            }
-            else IsExoticPrereleaseNoticeVisible = false;
+            _exoticPrereleaseAnswer = (version!, r);
+            ShowExoticPrereleaseNotice();
         }
         catch (Exception ex) { SessionLogService.Write($"[EXOTIC pre-release] Update check failed: {ex.Message}"); }
         finally { Interlocked.Exchange(ref _exoticPrereleaseCheckRunning, 0); }
+    }
+
+    /// <summary>Shows the notice only while the version it is about is in use: the user can switch to
+    /// Stable while GitHub is being asked, and back again later. None about a developer's own build,
+    /// which Update would replace.</summary>
+    private void ShowExoticPrereleaseNotice()
+    {
+        var r = _exoticPrereleaseAnswer is { } answer && answer.Version == _activeExoticVersion ? answer.Result : null;
+        var show = r?.State is ExoticPrereleaseCheckService.State.Behind or ExoticPrereleaseCheckService.State.NotOnBranch
+                   && r.HeadSha != _cfg.ExoticPrereleaseDismissedSha;
+        if (show)
+        {
+            _exoticPrereleaseNoticeSha = r!.HeadSha;
+            ExoticPrereleaseNoticeText = ExoticPrereleaseCheckService.Describe(r) + " Update?";
+        }
+        IsExoticPrereleaseNoticeVisible = show;
     }
 
     [RelayCommand]
@@ -515,7 +529,11 @@ public partial class MainWindowViewModel : ViewModelBase
     }
 
     [RelayCommand]
-    private void HideExoticPrereleaseNotice() => IsExoticPrereleaseNoticeVisible = false;
+    private void HideExoticPrereleaseNotice()
+    {
+        _exoticPrereleaseAnswer = null;
+        IsExoticPrereleaseNoticeVisible = false;
+    }
 
     [RelayCommand]
     private void OpenExoticPrereleaseCommits()
@@ -598,7 +616,7 @@ public partial class MainWindowViewModel : ViewModelBase
         ExoticSetup.IsExoticRunningFunc = () => IsRunActive;
         ExoticSetup.PrereleaseInstalled = () =>
         {
-            IsExoticPrereleaseNoticeVisible = false;
+            HideExoticPrereleaseNotice();
             _ = RefreshPrereleaseGatingAsync();
         };
         FrameAnalysis.FitsDirFunc      = () => Observation.FitsDir;
