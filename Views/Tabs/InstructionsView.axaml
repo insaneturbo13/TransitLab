@@ -433,7 +433,7 @@
             <TextBlock TextWrapping="Wrap" Margin="14,2,0,0" Text="[NEA]  — the planet name queried, whether it was found, any defaults applied"/>
             <TextBlock TextWrapping="Wrap" Margin="14,2,0,0" Text="[PlateSolve]  — ✓ or ✗ per frame for both Astrometry.net and ASTAP; all-frames summary"/>
             <TextBlock TextWrapping="Wrap" Margin="14,2,0,0" Text="[AavsoComp]  — number of comparison stars loaded, or the reason none were found"/>
-            <TextBlock TextWrapping="Wrap" Margin="14,2,0,0" Text="[AAVSO Login]  — the username, sites and equipment found on the account, and login result"/>
+            <TextBlock TextWrapping="Wrap" Margin="14,2,0,0" Text="[AAVSO Login]  — the sites and equipment found on the account, and the login result (never your email address or password)"/>
             <TextBlock TextWrapping="Wrap" Margin="14,2,0,0" Text="[AAVSO Upload]  — upload success or failure message"/>
             <TextBlock TextWrapping="Wrap" Margin="14,2,0,0" Text="[Run]  — the planet name, FITS directory, and inits.json path when Save &amp; Run is clicked; any validation failures"/>
             <TextBlock TextWrapping="Wrap" Margin="14,2,0,0" Text="[EXOTIC]  — every line of EXOTIC's live output"/>

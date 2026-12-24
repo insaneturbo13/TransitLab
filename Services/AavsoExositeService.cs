@@ -39,11 +39,18 @@ public sealed class AavsoExositeService : IDisposable
     // ── HTTP helpers ──────────────────────────────────────────────────────────
 
     // Issue #99: the diagnostics log is a file users send to other people, so secrets in form
-    // fields are never written: the password at all, CSRF tokens only as present/missing.
+    // fields are never written: the password at all, tokens and one-time codes only as
+    // present/missing, and of the login, which is an email address, only its kind.
     public static string Redact(string key, string value) =>
         key.Equals("password", StringComparison.OrdinalIgnoreCase) ? "[REDACTED]"
-        : key.Contains("csrf", StringComparison.OrdinalIgnoreCase) ? (string.IsNullOrEmpty(value) ? "[missing]" : "[present]")
+        : key.Equals("username", StringComparison.OrdinalIgnoreCase) ? $"[{EntryKind(value)}]"
+        : key.ToLowerInvariant() is "code" or "state" or "nonce" || key.Contains("csrf", StringComparison.OrdinalIgnoreCase)
+          || key.Contains("token", StringComparison.OrdinalIgnoreCase) ? (string.IsNullOrEmpty(value) ? "[missing]" : "[present]")
         : value;
+
+    /// <summary>A web address for the log: login redirects carry one-time codes in theirs.</summary>
+    public static string RedactUrl(string? url) =>
+        System.Text.RegularExpressions.Regex.Replace(url ?? "", "(?<=[?&#])([^=&#]+)=([^&#]*)", m => $"{m.Groups[1].Value}={Redact(m.Groups[1].Value, m.Groups[2].Value)}");
 
     /// <summary>A Set-Cookie value with the cookie's value hidden and its attributes kept:
     /// "app1_session=abc; expires=…; Path=/" → "app1_session=[REDACTED]; expires=…; Path=/".</summary>
@@ -66,14 +73,15 @@ public sealed class AavsoExositeService : IDisposable
     {
         try
         {
-            SessionLogService.Write($"[AAVSO HTTP] <-- {(int)r.StatusCode} {r.ReasonPhrase}  final-url: {r.RequestMessage?.RequestUri}");
+            SessionLogService.Write($"[AAVSO HTTP] <-- {(int)r.StatusCode} {r.ReasonPhrase}  final-url: {RedactUrl(r.RequestMessage?.RequestUri?.ToString())}");
             int skipped = 0;
             foreach (var h in r.Headers.Concat(r.Content.Headers))
             {
                 if (!LoggedHeaders.Contains(h.Key)) { skipped++; continue; }
                 foreach (var v in h.Value)
                     SessionLogService.Write($"[AAVSO HTTP]     {h.Key}: " +
-                        (h.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) ? RedactSetCookie(v) : v));
+                        (h.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) ? RedactSetCookie(v)
+                         : h.Key.Equals("Location", StringComparison.OrdinalIgnoreCase) ? RedactUrl(v) : v));
             }
             if (skipped > 0) SessionLogService.Write($"[AAVSO HTTP]     ({skipped} other headers not logged)");
             if (logPageSummary)
@@ -115,7 +123,7 @@ public sealed class AavsoExositeService : IDisposable
 
     private async Task<(string Html, string Url)> GetAsync(string url, CancellationToken ct)
     {
-        SessionLogService.Write($"[AAVSO HTTP] --> GET {url}");
+        SessionLogService.Write($"[AAVSO HTTP] --> GET {RedactUrl(url)}");
         var r = await _http.GetAsync(url, ct);
         await LogResponseAsync(r);
         r.EnsureSuccessStatusCode();
@@ -128,7 +136,7 @@ public sealed class AavsoExositeService : IDisposable
         string referer, CancellationToken ct)
     {
         var dataList = data.ToList();
-        SessionLogService.Write($"[AAVSO HTTP] --> POST {url}  (referer: {referer})");
+        SessionLogService.Write($"[AAVSO HTTP] --> POST {RedactUrl(url)}  (referer: {RedactUrl(referer)})");
         foreach (var kv in dataList)
             SessionLogService.Write($"[AAVSO HTTP]     {kv.Key} = {Redact(kv.Key, kv.Value)}");
 
@@ -153,7 +161,7 @@ public sealed class AavsoExositeService : IDisposable
         string referer, CancellationToken ct)
     {
         var dataList = data.ToList();
-        SessionLogService.Write($"[AAVSO HTTP] --> POST {url}  (referer: {referer})");
+        SessionLogService.Write($"[AAVSO HTTP] --> POST {RedactUrl(url)}  (referer: {RedactUrl(referer)})");
         foreach (var kv in dataList)
             SessionLogService.Write($"[AAVSO HTTP]     {kv.Key} = {Redact(kv.Key, kv.Value)}");
 
@@ -372,7 +380,6 @@ public sealed class AavsoExositeService : IDisposable
             var sites  = ParseSelect(submitHtml, "site");
             var equips = ParseSelect(submitHtml, "equipment");
 
-            SessionLogService.Write($"[AAVSO Login] User: {username}");
             SessionLogService.Write($"[AAVSO Login] Sites found ({sites.Count}): {string.Join(", ", sites.Select(s => $"\"{s.Name}\" (id={s.Id})"))}");
             SessionLogService.Write($"[AAVSO Login] Equipment found ({equips.Count}): {string.Join(", ", equips.Select(e => $"\"{e.Name}\" (id={e.Id})"))}");
 

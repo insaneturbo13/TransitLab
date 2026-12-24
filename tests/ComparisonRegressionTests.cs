@@ -551,7 +551,10 @@ finally
     Check(AavsoExositeService.Redact("password", "hunter2") == "[REDACTED]", "AAVSO log: password redacted");
     Check(AavsoExositeService.Redact("csrfmiddlewaretoken", "tok") == "[present]" && AavsoExositeService.Redact("csrfmiddlewaretoken", "") == "[missing]",
           "AAVSO log: CSRF token logged as present/missing");
-    Check(AavsoExositeService.Redact("username", "a@b.c") == "a@b.c", "AAVSO log: ordinary fields unchanged");
+    Check(AavsoExositeService.Redact("username", "a@b.c") == "[email]" && AavsoExositeService.Redact("username", "ATRA") == "[username (no @)]",
+          "AAVSO log: what kind of login it was, never the address");
+    Check(AavsoExositeService.Redact("code", "x1") == "[present]" && AavsoExositeService.Redact("id_token", "eyJ") == "[present]" && AavsoExositeService.Redact("state", "") == "[missing]"
+          && AavsoExositeService.Redact("site", "12") == "12", "AAVSO log: one-time codes hidden, ordinary fields unchanged");
     Check(AavsoExositeService.EntryKind("me@example.com") == "email" && AavsoExositeService.EntryKind("ATRA") == "username (no @)", "AAVSO log: entry kind");
     var page = "<html><head><title>Log in | AAVSO</title></head><body><input type=hidden name=csrfmiddlewaretoken value=SECRETTOKEN>" +
                "<div role=\"alert\">  Something   went wrong </div><span class=\"ulp-input-error-message\">Wrong email or password</span>" +

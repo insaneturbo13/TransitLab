@@ -201,7 +201,7 @@
                                        VerticalAlignment="Center"
                                        Margin="0,0,6,0"/>
                             <!-- MinWidth is set in code-behind to fit 25 characters (SizeAavsoEmailBox). -->
-                            <TextBox x:Name="AavsoEmailBox"
+                            <TextBox x:Name="AavsoEmailBox" Classes="secret"
                                      Text="{Binding AavsoUsername}"
                                      Watermark="you@example.com"
                                      VerticalAlignment="Center"
