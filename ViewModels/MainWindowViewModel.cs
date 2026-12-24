@@ -2568,9 +2568,10 @@ public partial class MainWindowViewModel : ViewModelBase
     /// <summary>
     /// Re-fit an existing "AAVSO_&lt;planet&gt;_&lt;date&gt;.txt" Exoplanet Watch report via EXOTIC's
     /// -pre mode — no FITS files, comp star selection, or plate solve needed. The orbital solution
-    /// (period, Rp/Rs, a/Rs, inc, ecc, Tc) is recovered exactly from the file's own #PRIORS-XC /
-    /// #RESULTS-XC metadata; only stellar parameters (Teff/logg/FeH, needed solely for EXOTIC's own
-    /// limb-darkening recompute) come from a fresh NASA Exoplanet Archive query.
+    /// (period, Rp/Rs, a/Rs, inc, ecc, Tc) is recovered exactly from the file's own #PRIORS-XC and
+    /// #TIMING-XC metadata; only stellar parameters (Teff/logg/FeH, needed solely for EXOTIC's own
+    /// limb-darkening recompute) come from a fresh NASA Exoplanet Archive query, and so does the
+    /// published Tc for a report written before EXOTIC 4.3.2, which has only the night's own.
     /// </summary>
     [RelayCommand]
     private async Task ImportAavsoReport()
@@ -2595,49 +2596,9 @@ public partial class MainWindowViewModel : ViewModelBase
             return;
         }
 
+        if (!await ApplyReportAsync(data)) return;
         var et = EquipmentTarget;
         var ob = Observation;
-
-        et.PlanetName = data.PlanetName;
-        await et.FetchFromNeaAsync();
-
-        if (et.NeaStatus.StartsWith('✗'))
-        {
-            SessionLogService.Write($"[Run] Import AAVSO Report — aborted, NEA lookup failed for stellar parameters: {et.NeaStatus}");
-            if (ShowErrorFunc is not null)
-                await ShowErrorFunc("Can't Import This File",
-                    $"The orbital solution was recovered from the file, but a NASA Exoplanet Archive lookup for " +
-                    $"\"{data.PlanetName}\" (needed only for stellar Teff/logg/FeH, which drive limb-darkening) failed:\n\n{et.NeaStatus}\n\n" +
-                    "Correct the planet name in this file or try again once NEA is reachable.");
-            return;
-        }
-
-        static string S(double v)  => v.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        static string? SU(double? v) => v is double d ? S(d) : null;
-
-        // Override the fit-driving parameters with the file's own exact original values —
-        // NEA is only trusted above for stellar parameters, never for the orbital solution.
-        et.OrbitalPeriod       = S(data.Period);
-        et.OrbitalPeriodUnc    = SU(data.PeriodUnc) ?? "";
-        et.RpRs                = S(data.RpRs);
-        et.RpRsUnc             = SU(data.RpRsUnc) ?? "";
-        et.ARs                 = S(data.ARs);
-        et.ARsUnc              = SU(data.ARsUnc) ?? "";
-        et.Inclination         = S(data.Inc);
-        et.InclinationUnc      = SU(data.IncUnc) ?? "";
-        et.Eccentricity        = S(data.Ecc);
-        et.MidTransitTime      = S(data.Tc);
-        et.MidTransitTimeUnc   = SU(data.TcUnc) ?? "";
-        et.HostStarName        = string.IsNullOrWhiteSpace(et.HostStarName) ? data.HostStarName : et.HostStarName;
-
-        et.Filter      = data.Filter;
-        et.CameraType  = data.Camera;
-        et.Binning     = data.Binning;
-        et.Notes       = data.Notes;
-        et.FilterMin   = SU(data.WlMin) ?? "";
-        et.FilterMax   = SU(data.WlMax) ?? "";
-        ob.AavsoCode      = data.ObsCode;
-        ob.SecondaryCode  = data.SecondaryObsCodes;
 
         var preReduced = new PreReducedExtras(
             PreredFilePath: path,
@@ -2645,7 +2606,8 @@ public partial class MainWindowViewModel : ViewModelBase
             FileUnits:      data.FileUnits,
             Exposure:       data.Exposure,
             CompStarRa:     data.CompStarRa, CompStarDec: data.CompStarDec,
-            CompStarX:      data.CompStarX,  CompStarY:   data.CompStarY);
+            CompStarX:      data.CompStarX,  CompStarY:   data.CompStarY,
+            Latitude:       data.Latitude,   Longitude:   data.Longitude, Elevation: data.Elevation);
 
         // Output into a fresh subfolder next to the source file — never overwrite the
         // AAVSO report being imported (a rerun would reproduce an identically-named file).
@@ -2678,6 +2640,67 @@ public partial class MainWindowViewModel : ViewModelBase
                 Results.ScanOutputFiles(reimportDir);
             });
         }
+    }
+
+    /// <summary>Fills the form from a report and the archive; false if the archive can't supply the
+    /// star's values.</summary>
+    private async Task<bool> ApplyReportAsync(AavsoReportImportService.AavsoReportData data)
+    {
+        var et = EquipmentTarget;
+        var ob = Observation;
+
+        ClearPlanet();   // or the last planet's values stay wherever the archive has none for this one
+        et.PlanetName = data.PlanetName;
+        await et.FetchFromNeaAsync();
+
+        if (et.NeaStatus.StartsWith('✗'))
+        {
+            SessionLogService.Write($"[Run] Import AAVSO Report — aborted, NEA lookup failed for stellar parameters: {et.NeaStatus}");
+            if (ShowErrorFunc is not null)
+                await ShowErrorFunc("Can't Import This File",
+                    $"The orbital solution was recovered from the file, but a NASA Exoplanet Archive lookup for " +
+                    $"\"{data.PlanetName}\" (needed only for stellar Teff/logg/FeH, which drive limb-darkening) failed:\n\n{et.NeaStatus}\n\n" +
+                    "Correct the planet name in this file or try again once NEA is reachable.");
+            return false;
+        }
+
+        static string S(double v)  => v.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        static string? SU(double? v) => v is double d ? S(d) : null;
+
+        // Override the fit-driving parameters with the file's own exact original values —
+        // NEA is only trusted above for stellar parameters, never for the orbital solution.
+        et.OrbitalPeriod       = S(data.Period);
+        et.OrbitalPeriodUnc    = SU(data.PeriodUnc) ?? "";
+        et.RpRs                = S(data.RpRs);
+        et.RpRsUnc             = SU(data.RpRsUnc) ?? "";
+        et.ARs                 = S(data.ARs);
+        et.ARsUnc              = SU(data.ARsUnc) ?? "";
+        et.Inclination         = S(data.Inc);
+        et.InclinationUnc      = SU(data.IncUnc) ?? "";
+        et.Eccentricity        = S(data.Ecc);
+        if (data.Tc is double tc)
+        {
+            // EXOTIC 4.3.1 doesn't know time standards, so it gets the time already converted.
+            et.SetMidTransitTime(IsPrereleaseActive || InitsReader.IsBjdTdb(data.TcStandard)
+                ? (S(tc), data.TcStandard, data.TcReference) : (S(data.TcBjdTdb ?? tc), "", ""));
+            et.MidTransitTimeUnc = SU(data.TcUnc) ?? "";
+        }
+        else if (string.IsNullOrWhiteSpace(et.MidTransitTime))
+        {
+            // Neither the report nor the archive has a published time. With the night's own, the
+            // fit still runs, but its timing offset comes out as zero.
+            et.MidTransitTime    = S(data.FittedTc);
+            et.MidTransitTimeUnc = SU(data.FittedTcUnc) ?? "";
+        }
+        et.HostStarName        = string.IsNullOrWhiteSpace(et.HostStarName) ? data.HostStarName : et.HostStarName;
+
+        et.SetFilter(data.Filter, SU(data.WlMin) ?? "", SU(data.WlMax) ?? "");
+        et.CameraType  = data.Camera;
+        et.Binning     = data.Binning;
+        et.Notes       = data.Notes;
+        ob.AavsoCode      = data.ObsCode;
+        ob.SecondaryCode  = data.SecondaryObsCodes;
+        return true;
     }
 
     private void RecordSubmissionFromFinalParams()
@@ -2834,6 +2857,15 @@ public partial class MainWindowViewModel : ViewModelBase
         Observation.BiasDir       = "";
         Observation.ObsDate       = "";
 
+        ClearPlanet();
+        EquipmentTarget.TargetXY      = "";
+        EquipmentTarget.CompXY        = "";
+        EquipmentTarget.Notes         = "";
+        EquipmentTarget.PixelScale    = "";
+    }
+
+    private void ClearPlanet()
+    {
         EquipmentTarget.PlanetName    = "";
         EquipmentTarget.TargetRa      = "";
         EquipmentTarget.TargetDec     = "";
@@ -2862,10 +2894,6 @@ public partial class MainWindowViewModel : ViewModelBase
         EquipmentTarget.StarDistance  = "";
         EquipmentTarget.PmRa          = "";
         EquipmentTarget.PmDec         = "";
-        EquipmentTarget.TargetXY      = "";
-        EquipmentTarget.CompXY        = "";
-        EquipmentTarget.Notes         = "";
-        EquipmentTarget.PixelScale    = "";
     }
 
     [RelayCommand]

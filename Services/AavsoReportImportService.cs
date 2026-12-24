@@ -29,7 +29,10 @@ public static class AavsoReportImportService
         double ARs, double? ARsUnc,
         double Inc, double? IncUnc,
         double Ecc,
-        double Tc, double? TcUnc,
+        double? Tc, double? TcUnc, string TcStandard, string TcReference,   // published; null if not in the file
+        double? TcBjdTdb,                                                   // the same time as EXOTIC converted it
+        double FittedTc, double? FittedTcUnc,
+        string? Latitude, string? Longitude, string? Elevation,   // null in a report from before EXOTIC 4.3.2
         string FileTimeFormat, string FileUnits);
 
     private static readonly Regex HeaderLine = new(@"^#([A-Za-z0-9_/\-]+)=(.*)$", RegexOptions.Compiled);
@@ -67,6 +70,7 @@ public static class AavsoReportImportService
 
         JsonObject? filterXc = kv.TryGetValue("FILTER-XC", out var filterJson) ? JsonNode.Parse(filterJson) as JsonObject : null;
         JsonObject? compXc   = kv.TryGetValue("COMP_STAR-XC", out var compJson) ? JsonNode.Parse(compJson) as JsonObject : null;
+        JsonObject? timingXc = kv.TryGetValue("TIMING-XC", out var timingJson) ? JsonNode.Parse(timingJson) as JsonObject : null;
 
         double PriorValue(string key) =>
             NumericParseService.TryParse(priors[key]?["value"]?.GetValue<string>(), out var v)
@@ -84,12 +88,26 @@ public static class AavsoReportImportService
             NumericParseService.TryParse(results[key]?["uncertainty"]?.GetValue<string>(), out var v)
                 ? v : null;
 
+        // "filter_width" since EXOTIC 4.3.2, a two-item "fwhm" list before.
         double? WlAt(int index) =>
-            filterXc?["fwhm"]?[index]?["value"] is JsonNode n &&
-            NumericParseService.TryParse(n.GetValue<string>(), out var v)
+            NumericParseService.TryParse(InitsReader.Text(
+                filterXc?["filter_width"]?[index == 0 ? "left_side_wavelength" : "right_side_wavelength"]?["value"]
+                ?? filterXc?["fwhm"]?[index]?["value"]), out var v)
                 ? v : null;
 
+        // The published transit time, since EXOTIC 4.3.2: as it was entered, with its time standard,
+        // in #TIMING-XC, and rounded among the priors. #RESULTS-XC's "Tc" is the night's own fit.
+        var ephemeris = timingXc?["ephemeris"] as JsonObject ?? new JsonObject();
+        double? publishedTc =
+            NumericParseService.TryParse(InitsReader.Text(ephemeris["source_epoch"]), out var tc) ||
+            NumericParseService.TryParse(InitsReader.Text(priors["Tc"]?["value"]), out tc) ? tc : null;
+        var tcStandard = InitsReader.Text(ephemeris["source_standard"]);
+        if (tcStandard == "UNKNOWN") tcStandard = "";
+        double? convertedTc = InitsReader.Text(ephemeris["model_standard"]) == "BJD_TDB" &&
+            NumericParseService.TryParse(InitsReader.Text(ephemeris["model_epoch"]), out var model) ? model : publishedTc;
+
         string? CompField(string key) => compXc?[key]?.GetValue<string>();
+        string? Site(string key) => NumericParseService.TryParse(kv.GetValueOrDefault(key), out _) ? kv[key] : null;
 
         return new AavsoReportData(
             PlanetName:        kv.GetValueOrDefault("EXOPLANET_NAME", ""),
@@ -113,7 +131,11 @@ public static class AavsoReportImportService
             ARs:               PriorValue("a/R*"),    ARsUnc:    PriorUnc("a/R*"),
             Inc:               PriorValue("inc"),     IncUnc:    PriorUnc("inc"),
             Ecc:               PriorValue("ecc"),
-            Tc:                ResultValue("Tc"),      TcUnc:     ResultUnc("Tc"),
+            Tc:                publishedTc,           TcUnc:     PriorUnc("Tc"),
+            TcStandard:        tcStandard,            TcReference: InitsReader.Text(ephemeris["source_reference"]),
+            TcBjdTdb:          convertedTc,
+            FittedTc:          ResultValue("Tc"),      FittedTcUnc: ResultUnc("Tc"),
+            Latitude:          Site("OBSLAT"), Longitude: Site("OBSLON"), Elevation: Site("OBSELEV"),
             FileTimeFormat:    kv.GetValueOrDefault("DATE_TYPE", "BJD_TDB"),
             FileUnits:         "flux");  // EXOTIC always writes MEASUREMENT_TYPE=Rnflux (normalized flux) for this file
     }
