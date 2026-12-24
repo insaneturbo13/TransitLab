@@ -50,6 +50,7 @@ public static class RevisionHistoryData
             "• Fix: the \"Likely cause\" line after a failed run names the error that ended the run. It could name one EXOTIC had already dealt with, and it missed some, such as a crashed worker process or a crash of EXOTIC 4.3.1. A damaged image is no longer reported as a corrupted limb-darkening cache.",
             "• Fix: answers you type for EXOTIC arrive intact when they contain letters such as é or symbols such as ±.",
             "• New: a note at the end of a run when the star at your Target X,Y isn't where EXOTIC expects your target. EXOTIC asks about this during the run, and with Auto prompts on TransitLab keeps your star without showing the question.",
+            "• Fix: plate solving with NextAstro failed on every frame. NextAstro's replies list the image size in a place where astropy refuses to write it, so EXOTIC's code stopped before saving the solution. And when no stars can be found in a frame, such as a saturated one taken in twilight, the message now says so.",
         ]),
         new("2.10.4", "2026-12-13",
         [
