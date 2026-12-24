@@ -383,6 +383,7 @@ public partial class ExoticSetupViewModel : ViewModelBase
     public Func<string, Task>?    ShowWarningAsync       { get; set; }
     public Func<string, string, Task<bool>>? ShowConfirmAsync { get; set; }  // (title, message) → proceed?
     public Action?                ConfigSaveCallback     { get; set; }
+    public Func<bool>?            IsExoticRunningFunc    { get; set; }
 
     // ── Commands ───────────────────────────────────────────────────────────────
 
@@ -803,6 +804,7 @@ public partial class ExoticSetupViewModel : ViewModelBase
     [RelayCommand]
     private async Task InstallStable()
     {
+        if (BlockedByRun()) return;
         if (_pythonExe is null) { HeadlineText = "Python is not detected.  Run  Check System  first."; return; }
 
         if (ShowConfirmAsync is not null)
@@ -842,6 +844,7 @@ public partial class ExoticSetupViewModel : ViewModelBase
     [RelayCommand]
     private async Task UninstallStable()
     {
+        if (BlockedByRun()) return;
         if (string.IsNullOrEmpty(_stablePythonExe)) return;
 
         SetBusy();
@@ -868,6 +871,7 @@ public partial class ExoticSetupViewModel : ViewModelBase
     [RelayCommand]
     private void RemoveStable()
     {
+        if (BlockedByRun()) return;
         if (string.IsNullOrEmpty(_stableVenvPath)) return;
         try
         {
@@ -951,7 +955,8 @@ public partial class ExoticSetupViewModel : ViewModelBase
     [RelayCommand]
     private async Task InstallBranch()
     {
-        if (_prereleasePythonBaseExe is null) { HeadlineText = "Python 3.12+ is not detected.  Run  Check System  on the Pre-release card first."; return; }
+        if (BlockedByRun()) return;
+        if (_prereleasePythonBaseExe is null) { HeadlineText = "Python 3.12–3.14 is not detected.  Run  Check System  on the Pre-release card first."; return; }
         if (string.IsNullOrWhiteSpace(BranchUrl)) { HeadlineText = "Paste a GitHub repository URL above before installing."; return; }
 
         if (ShowConfirmAsync is not null)
@@ -1006,6 +1011,7 @@ public partial class ExoticSetupViewModel : ViewModelBase
     [RelayCommand]
     private async Task UninstallPrerelease()
     {
+        if (BlockedByRun()) return;
         if (string.IsNullOrEmpty(_prereleasePythonExe)) return;
 
         SetBusy();
@@ -1032,6 +1038,7 @@ public partial class ExoticSetupViewModel : ViewModelBase
     [RelayCommand]
     private void RemovePrerelease()
     {
+        if (BlockedByRun()) return;
         if (string.IsNullOrEmpty(_prereleaseVenvPath)) return;
         try
         {
@@ -1055,6 +1062,14 @@ public partial class ExoticSetupViewModel : ViewModelBase
     }
 
     // ── Helpers ────────────────────────────────────────────────────────────────
+
+    /// <summary>Installing, uninstalling or removing would take away the files a run is using.</summary>
+    private bool BlockedByRun()
+    {
+        if (IsExoticRunningFunc?.Invoke() != true) return false;
+        HeadlineText = "EXOTIC is running.  Let the run finish or cancel it, then try again.";
+        return true;
+    }
 
     private void SetBusy()
     {

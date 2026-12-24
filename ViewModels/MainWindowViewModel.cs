@@ -257,7 +257,7 @@ public partial class MainWindowViewModel : ViewModelBase
     private async Task SelfUpdateNowAsync()
     {
         SessionLogService.Write("[Update] User clicked Update Now (self-update)");
-        if (_pendingInstallerUpdate is null) return;
+        if (_pendingInstallerUpdate is null || await SelfUpdateMustWaitAsync()) return;
 
         var tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "TransitLab");
         System.IO.Directory.CreateDirectory(tempDir);
@@ -295,6 +295,13 @@ public partial class MainWindowViewModel : ViewModelBase
             }
             SessionLogService.Write("[Update] Installer signature verified against the TransitLab release key.");
 
+            if (await SelfUpdateMustWaitAsync())   // a run was started during the download
+            {
+                IsUpdateDownloading = false;
+                IsUpdateAvailable   = true;
+                return;
+            }
+
             UpdateStatusText = "Installing update — TransitLab will close and reopen automatically…";
             SessionLogService.Write($"[Update] Launching silent installer: {destPath}");
             UpdateService.LaunchSilentInstall(destPath);
@@ -313,6 +320,17 @@ public partial class MainWindowViewModel : ViewModelBase
             IsUpdateDownloading = false;
             IsUpdateDone        = true;
         }
+    }
+
+    /// <summary>True, and the user is told why, when TransitLab can't be updated now: the installer closes
+    /// it, which would stop EXOTIC or the Archive tab.</summary>
+    private async Task<bool> SelfUpdateMustWaitAsync()
+    {
+        const string why = "The update closes TransitLab, which would stop it. Let it finish or cancel it, then click Update Now again.";
+        if (await MustWaitForRunAsync(why)) return true;
+        if (!Archive.IsRunning) return false;
+        if (ShowInfoFunc is not null) await ShowInfoFunc("The Archive Tab Is Still Working", why);
+        return true;
     }
 
     [RelayCommand]
@@ -482,7 +500,8 @@ public partial class MainWindowViewModel : ViewModelBase
     private async Task UpdateExoticPrereleaseAsync()
     {
         SessionLogService.Write("[EXOTIC pre-release] User clicked Update on the update notice.");
-        IsExoticPrereleaseNoticeVisible = false;
+        if (await MustWaitForRunAsync("The update replaces files this run is using. Let the run finish or cancel it, then click Update again.")) return;
+        HideExoticPrereleaseNotice();
         if (UpdateExoticPrereleaseFunc is not null) await UpdateExoticPrereleaseFunc();
     }
 
@@ -552,6 +571,8 @@ public partial class MainWindowViewModel : ViewModelBase
     private bool                      _ldtkCorruptionAlerted;
     private bool                      _sawLdtkTracebackFrame;
     private bool                      _ldtkNetworkFailureDetected;
+    private (string Own, string Run)? _saveDirs;                 // the user's Save Plots folder and the run's own, which ob.SaveDir holds for now
+    private bool                      _runStarted;               // from the click on: it takes a moment until EXOTIC itself runs
 
     private AppConfig _cfg;
     private string?   _detectedExoticVersion;
@@ -569,6 +590,7 @@ public partial class MainWindowViewModel : ViewModelBase
             SaveExoticSetupLists();
             _ = RefreshPrereleaseGatingAsync();
         };
+        ExoticSetup.IsExoticRunningFunc = () => IsRunActive;
         ExoticSetup.PrereleaseInstalled = () =>
         {
             IsExoticPrereleaseNoticeVisible = false;
@@ -1034,6 +1056,10 @@ public partial class MainWindowViewModel : ViewModelBase
 
     public void SaveOnExit()
     {
+        // A run that is still on doesn't get to its own clean-up once the window is gone.
+        if (IsExoticRunning) SessionLogService.Write("[Run] TransitLab closed during an EXOTIC run, which stops it.");
+        StopExoticProcess();
+        PutBackAfterRun();
         SnapshotToConfig();
         ConfigService.Save(_cfg);
     }
@@ -1441,7 +1467,7 @@ public partial class MainWindowViewModel : ViewModelBase
     // ── Toolbar commands ──────────────────────────────────────────────────────
 
     [RelayCommand]
-    private async Task SaveAndRun() => await SaveAndRunAsync("-red");
+    private async Task SaveAndRun() => await OneRunAsync(() => SaveAndRunAsync("-red"));
 
     /// <summary>
     /// Quick Look (-ql) — EXOTIC 4.3.2 pre-release only. Runs a fast least-squares fit instead
@@ -1458,13 +1484,31 @@ public partial class MainWindowViewModel : ViewModelBase
                 await ShowErrorFunc("Quick Look Unavailable", QuickLookRequirementNote);
             return;
         }
-        await SaveAndRunAsync("-ql");
+        await OneRunAsync(() => SaveAndRunAsync("-ql"));
+    }
+
+    private bool IsRunActive => IsExoticRunning || _runStarted;
+
+    /// <summary>True, and the user is told why, when something can't be done because EXOTIC is running.</summary>
+    private async Task<bool> MustWaitForRunAsync(string why)
+    {
+        if (!IsRunActive) return false;
+        if (ShowInfoFunc is not null) await ShowInfoFunc("EXOTIC Is Running", why);
+        return true;
+    }
+
+    /// <summary>Runs one thing that starts EXOTIC, unless another is on, and leaves the user's
+    /// folders as they were.</summary>
+    private async Task OneRunAsync(Func<Task> run)
+    {
+        if (IsRunActive) return;
+        _runStarted = true;
+        try { await run(); }
+        finally { PutBackAfterRun(); _runStarted = false; }
     }
 
     private async Task SaveAndRunAsync(string mode)
     {
-        if (IsExoticRunning) return;
-
         if (Observation.FitsDirNeedsHeaderRead)
         {
             if (_isAutomationRunning)
@@ -1678,6 +1722,7 @@ public partial class MainWindowViewModel : ViewModelBase
             runSaveDir = Path.Combine(baseSaveDir, BuildRunResultsDirName(baseSaveDir));
             if (!await MakeResultsFolderAsync(runSaveDir, "Choose another Save Plots Directory on the Data tab.")) return;
             ob.SaveDir = runSaveDir;
+            _saveDirs  = (originalSaveDir, runSaveDir);
         }
 
         var path = Path.Combine(runSaveDir ?? InitsDefaultPath(), $"inits_{ts}.json");
@@ -1691,7 +1736,7 @@ public partial class MainWindowViewModel : ViewModelBase
             var list = string.Join("\n", excludedInfo.Select(x => $"  Frame {x.Number}:  {x.Filename}"));
             var proceed = await ShowConfirmFunc("Excluded Frames",
                 $"{excludedInfo.Count} frame{(excludedInfo.Count == 1 ? "" : "s")} will be temporarily moved out of the FITS directory before EXOTIC runs:\n\n{list}");
-            if (!proceed) { ob.SaveDir = originalSaveDir; return; }
+            if (!proceed) return;
         }
         else if (excludedInfo.Count > 0 && _isAutomationRunning)
         {
@@ -1735,21 +1780,11 @@ public partial class MainWindowViewModel : ViewModelBase
         }
         finally
         {
-            // ── Remove the staged raw lights (Debayer with EXOTIC) ────────────
-            ExoticDebayerService.Cleanup(_exoticDebayerPlan);
-            _exoticDebayerPlan = null;
-
-            // ── Restore excluded files after EXOTIC finishes ──────────────────
-            if (_activeExclSession is not null)
-            {
-                ExclusionService.RestoreSession(_activeExclSession);
+            if (PutBackAfterRun())
                 FrameAnalysis.ScanStatus = $"✓  Excluded files restored to {Path.GetFileName(fitsDir)}";
-                _activeExclSession = null;
-            }
 
             // ── Scan the run's own output subfolder after EXOTIC finishes ─────
             var saveDir = runSaveDir;
-            ob.SaveDir  = originalSaveDir;
             if (!string.IsNullOrEmpty(saveDir))
             {
                 FixAavsoSecondaryObscodes(saveDir);
@@ -1779,6 +1814,25 @@ public partial class MainWindowViewModel : ViewModelBase
                 await ShowErrorFunc("Cannot Run EXOTIC", $"The folder for the results can't be made:\n{folder}\n\n{ex.Message}\n\n{whatToDo}");
             return false;
         }
+    }
+
+    /// <summary>
+    /// Undoes what a run changed for its own duration: the staged raw lights, the excluded frames
+    /// moved aside, and the Save Plots folder. Returns true if excluded frames were put back.
+    /// </summary>
+    private bool PutBackAfterRun()
+    {
+        ExoticDebayerService.Cleanup(_exoticDebayerPlan);
+        _exoticDebayerPlan = null;
+
+        var hadExcluded = _activeExclSession is not null;
+        if (_activeExclSession is not null) ExclusionService.RestoreSession(_activeExclSession);
+        _activeExclSession = null;
+
+        // (Unless the user has loaded another night in the meantime.)
+        if (_saveDirs is var (own, run) && Observation.SaveDir == run) Observation.SaveDir = own;
+        _saveDirs = null;
+        return hadExcluded;
     }
 
     // ── AAVSO output post-processing ──────────────────────────────────────────
@@ -2226,6 +2280,11 @@ public partial class MainWindowViewModel : ViewModelBase
             // Stdout: interactive — surfaces EXOTIC prompts to the user in the Results tab
             await ReadStdoutInteractiveAsync(proc, _exoticCts.Token);
 
+            if (_exoticCts.IsCancellationRequested)
+            {
+                await Task.Run(() => proc.WaitForExit(15_000));   // CancelExotic is ending it
+                throw new OperationCanceledException();
+            }
             await stderrTask;
             await Task.Run(() => proc.WaitForExit());
 
@@ -2337,9 +2396,30 @@ public partial class MainWindowViewModel : ViewModelBase
     private void CancelExotic()
     {
         SessionLogService.Write("[Run] User cancelled EXOTIC run.");
-        try { _exoticProcess?.Kill(entireProcessTree: true); } catch { }
-        Results.CancelPrompt();
         _exoticCts?.Cancel();
+        Results.CancelPrompt();
+        Task.Run(StopExoticProcess);
+    }
+
+    /// <summary>Ends EXOTIC and every process it started.</summary>
+    private void StopExoticProcess()
+    {
+        if (_exoticProcess is not { } proc) return;
+        try
+        {
+            // A venv's python.exe only launches the real Python. Kill(entireProcessTree) ends that launcher
+            // first, which takes the real Python with it, and then finds no children to end: EXOTIC's worker
+            // processes would stay in memory. taskkill lists the whole tree before it ends anything.
+            if (OperatingSystem.IsWindows())
+            {
+                using var taskkill = Process.Start(new ProcessStartInfo(
+                    Path.Combine(Environment.SystemDirectory, "taskkill.exe"), $"/T /F /PID {proc.Id}")
+                    { UseShellExecute = false, CreateNoWindow = true });
+                taskkill?.WaitForExit(10_000);
+            }
+            if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+        }
+        catch { /* it ended by itself */ }
     }
 
     /// <summary>
@@ -2617,6 +2697,12 @@ public partial class MainWindowViewModel : ViewModelBase
     private async Task ImportAavsoReport()
     {
         SessionLogService.Write("[Run] User clicked Import AAVSO Report");
+        if (await MustWaitForRunAsync("Importing a report starts EXOTIC too. Let this run finish or cancel it, then import the report.")) return;
+        await OneRunAsync(ImportAavsoReportAsync);
+    }
+
+    private async Task ImportAavsoReportAsync()
+    {
         if (OpenAavsoFilePickerFunc is null) return;
 
         var path = await OpenAavsoFilePickerFunc(
@@ -2657,6 +2743,7 @@ public partial class MainWindowViewModel : ViewModelBase
             $"pre_import_{DateTime.Now:yyyyMMdd_HHmmss}");
         if (!await MakeResultsFolderAsync(reimportDir, "The results go next to the report: copy it to a folder you can write to, then import it again.")) return;
         ob.SaveDir = reimportDir;
+        _saveDirs  = (originalSaveDir, reimportDir);
 
         var initsPath = Path.Combine(reimportDir, $"inits_{DateTime.Now:yyyyMMdd_HHmmss}.json");
         WriteInits(initsPath, preReduced);
@@ -2671,7 +2758,6 @@ public partial class MainWindowViewModel : ViewModelBase
         }
         finally
         {
-            ob.SaveDir = originalSaveDir;
             FixAavsoSecondaryObscodes(reimportDir);
             CreateWebObsCompatibleAidFile(reimportDir);
             Avalonia.Threading.Dispatcher.UIThread.Post(() =>
@@ -2940,6 +3026,7 @@ public partial class MainWindowViewModel : ViewModelBase
     private async Task ClearLdtkCache()
     {
         SessionLogService.Write("[Tools] User clicked Clear ldtk Cache");
+        if (await MustWaitForRunAsync("This run may be using the cache. Let it finish or cancel it, then clear the cache.")) return;
 
         if (ShowConfirmFunc is not null)
         {

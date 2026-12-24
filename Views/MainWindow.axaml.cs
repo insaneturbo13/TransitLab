@@ -68,11 +68,31 @@ public partial class MainWindow : Window
             }
         };
 
-        Closing += (_, _) =>
+        Closing += (_, e) =>
         {
-            if (DataContext is MainWindowViewModel vm)
-                vm.SaveOnExit();
+            if (DataContext is not MainWindowViewModel vm) return;
+            // Signing out, shutting down and an installer close the app as well, and a question would hold
+            // them up. A Mac's Quit comes in the same way.
+            bool mustClose = e.CloseReason == WindowCloseReason.OSShutdown || e.CloseReason == WindowCloseReason.ApplicationShutdown && !OperatingSystem.IsMacOS();
+            if (vm.IsExoticRunning && !_closeDuringRun && !mustClose)
+            {
+                e.Cancel = true;
+                ConfirmCloseDuringRun();
+                return;
+            }
+            vm.SaveOnExit();
         };
+    }
+
+    private bool _closeDuringRun;
+
+    private async void ConfirmCloseDuringRun()
+    {
+        if (!await ShowConfirmAsync("EXOTIC Is Still Running",
+                "Closing TransitLab stops this run, and what it has worked out so far is lost.\n\n" +
+                "Choose Cancel to let it finish.")) return;
+        _closeDuringRun = true;
+        Close();
     }
 
     /// <summary>Issue #81: on a small screen (e.g. 1366×768) the default size is larger than the
