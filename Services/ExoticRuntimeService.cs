@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -12,6 +13,22 @@ public sealed record ExoticRuntime(string PythonExePath, string? ExoticExePath, 
 
 public static class ExoticRuntimeService
 {
+    /// <summary>True for EXOTIC 4.3.2, its development builds and every later version: the ones with
+    /// Quick Look, NextAstro and the switches under Settings → Advanced.</summary>
+    public static bool HasPrereleaseFeatures(string? version)
+    {
+        var release = Regex.Match(version ?? "", @"^\s*v?(\d+\.\d+(?:\.\d+)?)");
+        return release.Success && Version.TryParse(release.Groups[1].Value, out var v) && v >= new Version(4, 3, 2);
+    }
+
+    /// <summary>True when two version strings name the same EXOTIC build. A development version ends
+    /// with the day it was built (".d20261223"), which differs between two builds of one commit.</summary>
+    public static bool IsSameBuild(string? a, string? b)
+    {
+        static string WithoutBuildDay(string? v) => Regex.Replace(v?.Trim() ?? "", @"[.+]d\d{8}$", "");
+        return string.Equals(WithoutBuildDay(a), WithoutBuildDay(b), StringComparison.OrdinalIgnoreCase);
+    }
+
     public static async Task<ExoticRuntime?> ResolveAsync(
         string savedPythonPath,
         string savedExoticPath,
@@ -76,6 +93,7 @@ public static class ExoticRuntimeService
                 candidates.Add(Path.Combine(envDir, "python.exe"));
                 candidates.Add(Path.Combine(envDir, "python3.exe"));
             }
+            candidates.Add(Path.Combine(commandDir, "python.exe"));   // a venv keeps both in Scripts
         }
         else
         {

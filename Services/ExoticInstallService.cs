@@ -30,6 +30,12 @@ public record PythonInfo(string Version, string ExePath)
         if (!int.TryParse(parts[0], out var maj) || !int.TryParse(parts[1], out var min)) return false;
         return maj != 3 || min < 10 || min > 12;
     }
+
+    /// <summary>The Python versions the EXOTIC pre-release installs on. 3.15 is refused by one of its
+    /// requirements, colour-demosaicing.</summary>
+    public const int PrereleaseMinMinor = 12, PrereleaseMaxMinor = 14;
+    public static bool SupportsPrerelease(string? version) =>
+        version is not null && IsCompatible(version, PrereleaseMinMinor, PrereleaseMaxMinor);
 }
 
 public static class ExoticInstallService
@@ -70,9 +76,9 @@ public static class ExoticInstallService
 
     /// <param name="maxMinor">
     /// Upper bound on Python's minor version. When set (Stable passes 12, EXOTIC 4.3.1's
-    /// supported ceiling), an in-range interpreter is preferred; only if NONE exists does the
-    /// search fall back to a newer one so Check System can still detect it and warn. Pre-release
-    /// and the generic callers leave this unbounded, so their behavior is unchanged.
+    /// supported ceiling; Pre-release passes 14), an in-range interpreter is preferred; only if
+    /// NONE exists does the search fall back to a newer one so Check System can still detect it
+    /// and say so. The generic callers leave this unbounded.
     /// </param>
     public static async Task<PythonInfo?> FindPythonAsync(
         CancellationToken ct = default, int minMinor = 10, int maxMinor = int.MaxValue)
@@ -113,6 +119,12 @@ public static class ExoticInstallService
                 "/usr/local/bin/python3.8",
                 Path.Combine(home, ".pyenv", "shims", "python3.10"),
                 Path.Combine(home, ".pyenv", "shims", "python3"),
+                "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13",
+                "/usr/local/bin/python3.13",
+                "/opt/homebrew/bin/python3.13",
+                "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3.14",
+                "/usr/local/bin/python3.14",
+                "/opt/homebrew/bin/python3.14",
             };
             foreach (var absPath in macosPaths)
             {
@@ -122,8 +134,9 @@ public static class ExoticInstallService
             }
         }
 
-        // 3. python3.12 / python3.10 / python3 / python on PATH (newest-first)
-        foreach (var cmd in new[] { "python3.12", "python3.11", "python3.10", "python3.9", "python3", "python" })
+        // 3. python3.12 / python3.10 / python3 / python on PATH (newest-first; 3.13 and 3.14 only
+        //    run the pre-release, so an older one that may hold EXOTIC 4.3.1 goes first)
+        foreach (var cmd in new[] { "python3.12", "python3.11", "python3.10", "python3.9", "python3", "python", "python3.13", "python3.14" })
         {
             var p = await ProbeExeAsync(cmd, ct, minMinor, maxMinor);
             if (p != null) return p;
@@ -135,25 +148,19 @@ public static class ExoticInstallService
 
         // 4. Derive python.exe from exotic.exe — covers conda envs and pip --user installs
         //    that the above steps miss (e.g. miniconda3\envs\exotic_env\python.exe)
-        var exoticExe = ExoticFinder.Find("");
-        if (!string.IsNullOrEmpty(exoticExe))
-        {
-            var scriptsDir = Path.GetDirectoryName(exoticExe);
-            var envDir     = scriptsDir is not null ? Path.GetDirectoryName(scriptsDir) : null;
-            if (envDir is not null)
-            {
-                foreach (var name in new[] { "python.exe", "python3.exe" })
-                {
-                    var candidate = Path.Combine(envDir, name);
-                    if (!File.Exists(candidate)) continue;
-                    var ver = await GetVersionAsync(candidate, ct);
-                    if (ver is not null && PythonInfo.IsCompatible(ver, minMinor, maxMinor))
-                        return new PythonInfo(ver, candidate);
-                }
-            }
-        }
+        if (ExoticRuntimeService.DerivePythonExe(ExoticFinder.Find("")) is { } besideExotic &&
+            await GetVersionAsync(besideExotic, ct) is { } ver && PythonInfo.IsCompatible(ver, minMinor, maxMinor))
+            return new PythonInfo(ver, besideExotic);
 
         return null;
+    }
+
+    /// <summary>Reads one line of "py -0p": " -V:3.12 *  C:\...\python.exe", or " -3.12-64 *  C:\..." from
+    /// launchers before Python 3.11. 32-bit and ARM installs are skipped: EXOTIC has no packages for them.</summary>
+    public static (string Version, string Path)? ParsePyLauncherLine(string line)
+    {
+        var m = Regex.Match(line.Trim(), @"^-(?:V:)?(\d+\.\d+)(?:-64|\[-64\])?\s+(?:\*\s*)?(.+python\.exe)$", RegexOptions.IgnoreCase);
+        return m.Success ? (m.Groups[1].Value, m.Groups[2].Value.Trim()) : null;
     }
 
     private static async Task<PythonInfo?> FindViaPyLauncherAsync(CancellationToken ct, int minMinor, int maxMinor = int.MaxValue)
@@ -162,17 +169,11 @@ public static class ExoticInstallService
         try
         {
             var output = await RunCaptureAsync("py", "-0p", ct);
-            // Each line: " -V:3.11 *        C:\...\Python311\python.exe"
             foreach (var line in output.Split('\n'))
             {
-                var m = Regex.Match(line.Trim(),
-                    @"-V:(\d+\.\d+)\s+\*?\s+(.+python\.exe)", RegexOptions.IgnoreCase);
-                if (!m.Success) continue;
-                var verShort = m.Groups[1].Value;
-                var path     = m.Groups[2].Value.Trim();
-                if (!File.Exists(path)) continue;
-                var full = await GetVersionAsync(path, ct) ?? verShort;
-                if (PythonInfo.IsCompatible(full, minMinor, maxMinor)) return new PythonInfo(full, path);
+                if (ParsePyLauncherLine(line) is not { } found || !File.Exists(found.Path)) continue;
+                var full = await GetVersionAsync(found.Path, ct) ?? found.Version;
+                if (PythonInfo.IsCompatible(full, minMinor, maxMinor)) return new PythonInfo(full, found.Path);
             }
         }
         catch { }
@@ -1270,7 +1271,10 @@ public static class ExoticInstallService
             UseShellExecute = false,       CreateNoWindow        = true,
         };
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Cannot start {exe}.");
+        // Read both: a program waits forever once the pipe nobody reads is full (about 4 KB).
+        var stderr = proc.StandardError.ReadToEndAsync(ct);
         var stdout = await proc.StandardOutput.ReadToEndAsync(ct);
+        await stderr;
         await proc.WaitForExitAsync(ct);
         return stdout;
     }

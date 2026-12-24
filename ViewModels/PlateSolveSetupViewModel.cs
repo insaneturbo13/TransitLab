@@ -17,9 +17,9 @@ public partial class PlateSolveSetupViewModel : ViewModelBase
     [ObservableProperty] private bool _useNextAstro      = false;
     [ObservableProperty] private bool _useStarFix        = false;
 
-    // NextAstroPlateSolution only exists in the EXOTIC pre-release dev build built off the
-    // 4.3.2 tag — reported by pip/setuptools_scm as "4.3.2.dev<N>+g<hash>.d<date>", not a
-    // clean "4.3.2". Defaults to false (grayed out) until CheckNextAstroSupportAsync confirms it.
+    // NextAstroPlateSolution only exists from EXOTIC 4.3.2 on, development builds included
+    // ("4.3.2.dev<N>+g<hash>.d<date>"). Defaults to false (grayed out) until
+    // CheckNextAstroSupportAsync confirms it.
     [ObservableProperty] private bool _isNextAstroSupported = false;
 
     public string NextAstroRequirementNote { get; } =
@@ -484,7 +484,7 @@ public partial class PlateSolveSetupViewModel : ViewModelBase
             var version = pythonExe is not null
                 ? await ExoticInstallService.GetExoticVersionAsync(pythonExe)
                 : null;
-            IsNextAstroSupported = version?.StartsWith("4.3.2.dev", StringComparison.OrdinalIgnoreCase) == true;
+            IsNextAstroSupported = ExoticRuntimeService.HasPrereleaseFeatures(version);
         }
         catch
         {

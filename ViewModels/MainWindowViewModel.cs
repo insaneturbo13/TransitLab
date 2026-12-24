@@ -518,7 +518,7 @@ public partial class MainWindowViewModel : ViewModelBase
             var version = !string.IsNullOrWhiteSpace(pythonExe)
                 ? await ExoticInstallService.GetExoticVersionAsync(pythonExe)
                 : null;
-            IsPrereleaseActive = version?.StartsWith("4.3.2.dev", StringComparison.OrdinalIgnoreCase) == true;
+            IsPrereleaseActive = ExoticRuntimeService.HasPrereleaseFeatures(version);
             _activeExoticVersion = version;
         }
         catch

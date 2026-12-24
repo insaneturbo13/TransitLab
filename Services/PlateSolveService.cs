@@ -130,7 +130,7 @@ else:
         if (IsOnlineSolver(config.Solver))
         {
             pythonExe = NormalizePythonExe(pythonExePath)
-                     ?? DerivePythonExe(exoticExePath)
+                     ?? ExoticRuntimeService.DerivePythonExe(exoticExePath)
                      ?? (await ExoticInstallService.FindPythonAsync(ct))?.ExePath;
             if (pythonExe is null)
                 return new Result(false, "Python not found — install Python and EXOTIC using the EXOTIC Setup tab first.");
@@ -892,23 +892,6 @@ else:
         }
         catch { /* best-effort */ }
         return 0;
-    }
-
-    private static string? DerivePythonExe(string exoticExePath)
-    {
-        if (string.IsNullOrEmpty(exoticExePath)) return null;
-
-        var directPython = NormalizePythonExe(exoticExePath);
-        if (directPython is not null) return directPython;
-
-        // exotic.exe is in <env>\Scripts\  →  python.exe is in <env>\
-        var scriptsDir = Path.GetDirectoryName(exoticExePath);
-        if (scriptsDir is null) return null;
-        var envDir = Path.GetDirectoryName(scriptsDir);
-        if (envDir is null) return null;
-
-        var python = Path.Combine(envDir, "python.exe");
-        return File.Exists(python) ? python : null;
     }
 
     private static string? NormalizePythonExe(string pythonExePath)
