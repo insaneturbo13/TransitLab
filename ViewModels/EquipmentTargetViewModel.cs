@@ -1061,6 +1061,28 @@ public partial class EquipmentTargetViewModel : ViewModelBase
         return planet;
     }
 
+    /// <summary>The planet the archive was last asked about, and whether it has it.</summary>
+    private (string Planet, bool Found) _archiveAnswer = ("", false);
+
+    /// <summary>True for a planet the archive doesn't have: EXOTIC can treat it as a candidate and fill
+    /// in its missing values. The name doesn't tell (TIC 237913194 b is confirmed, a new TOI-1234 b
+    /// isn't), so this asks the archive if that hasn't been done. If it can't be reached, EXOTIC's own
+    /// rule for names decides (_candidate_name_reason in nea.py).</summary>
+    public async Task<bool> IsCandidateAsync()
+    {
+        var planet = ResolveKnownHostAlias(PlanetName.Trim(), out _);
+        if (!planet.Equals(_archiveAnswer.Planet, StringComparison.OrdinalIgnoreCase))
+        {
+            try { _archiveAnswer = (planet, await NeaService.FetchAsync(planet) is not null); }
+            catch (Exception ex)
+            {
+                Services.SessionLogService.Write($"[NEA] Couldn't check whether \"{planet}\" is confirmed: {ex.Message}");
+                return Regex.IsMatch(planet, @"^TIC|\.\d{2,}$", RegexOptions.IgnoreCase);
+            }
+        }
+        return !_archiveAnswer.Found;
+    }
+
     public async Task FetchFromNeaAsync()
     {
         var planet = PlanetName.Trim();
@@ -1108,6 +1130,7 @@ public partial class EquipmentTargetViewModel : ViewModelBase
             _isNeaRunning = false;
             NeaStatus = $"✗  \"{planet}\" not found in NASA Exoplanet Archive.";
             Services.SessionLogService.Write($"[NEA] Not found: \"{planet}\"");
+            _archiveAnswer = (planet, false);
 
             // A "TIC nnnn" candidate that isn't in the archive: take the star's position (and
             // proper motion) from ExoFOP, so Auto Target X,Y and Fetch Comps can work. Planet
@@ -1148,6 +1171,7 @@ public partial class EquipmentTargetViewModel : ViewModelBase
         }
 
         PlanetName        = data.PlanetName;
+        _archiveAnswer    = (data.PlanetName.Trim(), true);
         HostStarName      = data.HostStarName;
         TargetRa          = data.Ra;
         TargetDec         = data.Dec;
