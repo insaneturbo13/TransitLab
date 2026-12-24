@@ -6,6 +6,11 @@ sealed class CannedWeb(Func<string, string?> reply) : HttpMessageHandler
 {
     public int Requests;
     public Action? Halfway;   // called when half of a reply has arrived
+    public bool Late;         // the reply comes from another thread, and not at once
+
+    /// <summary>From here on no service of the app reaches the network, whatever a test makes it ask for.</summary>
+    public static void NoNetwork() => new CannedWeb(_ => null).InPlaceOf(
+        [.. typeof(TransitLab.App).Assembly.GetTypes().Where(t => t.GetField("Http", BindingFlags.NonPublic | BindingFlags.Static)?.FieldType == typeof(HttpClient))]);
 
     public CannedWeb InPlaceOf(params Type[] services)
     {
@@ -20,6 +25,11 @@ sealed class CannedWeb(Func<string, string?> reply) : HttpMessageHandler
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
         Requests++;
+        return Late ? Task.Run(() => Answer(request)) : Answer(request);
+    }
+
+    private Task<HttpResponseMessage> Answer(HttpRequestMessage request)
+    {
         return reply(Uri.UnescapeDataString(request.RequestUri!.ToString())) is { } body
             ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new TwoHalves(System.Text.Encoding.UTF8.GetBytes(body), this)) })
             : throw new HttpRequestException("No network in this test.");

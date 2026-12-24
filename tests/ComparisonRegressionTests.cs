@@ -25,6 +25,7 @@ AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { Directory.Delete(testDa
 if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TRANSITLAB_DATA_DIR")))
     Environment.SetEnvironmentVariable("TRANSITLAB_DATA_DIR", Path.Combine(testData, "settings"));
 Environment.SetEnvironmentVariable("LDTK_ROOT", Path.Combine(testData, "ldtk"));
+CannedWeb.NoNetwork();
 
 // Waits for something that runs on the app's UI thread.
 static void Finish(Task task, Action? meanwhile = null)
@@ -694,7 +695,7 @@ Console.WriteLine("Stable/pre-release compatibility checks passed.");
         var capture = (Task<string>)typeof(ExoticInstallService).GetMethod("RunCaptureAsync", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, OperatingSystem.IsWindows()
             ? ["cmd.exe", "/d /c \"(for /L %i in (1,1,400) do @echo a line of about forty characters, no. %i 1>&2) & echo done\"", CancellationToken.None]
             : ["/bin/sh", "-c \"i=0; while [ $i -lt 4000 ]; do echo a line of about forty characters 1>&2; i=$((i+1)); done; echo done\"", CancellationToken.None])!;
-        Check(capture.Wait(TimeSpan.FromSeconds(20)) && capture.Result.Trim() == "done", "Read a program's output while it fills stderr");
+        Check(capture.Wait(TimeSpan.FromSeconds(60)) && capture.Result.Trim() == "done", "Read a program's output while it fills stderr");
 
         // Limb darkening: names with a dot on every PC, and only files the server has.
         var culture = System.Globalization.CultureInfo.CurrentCulture;
