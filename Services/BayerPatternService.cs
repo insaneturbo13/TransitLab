@@ -13,7 +13,7 @@ namespace TransitLab.Services;
 ///
 /// TransitLab keeps only the green channel, so what matters is where the green sites are: on the
 /// main diagonal of each 2×2 cell (GRBG, GBRG) or on the other one (RGGB, BGGR). The two green
-/// sites see the same light, so their medians match closely; the red and blue sites differ from
+/// sites see the same light, so their levels match closely; the red and blue sites differ from
 /// them and from each other. That can be measured on almost any frame with some color in it —
 /// telling red from blue can't, and doesn't change the green channel.
 /// </summary>
@@ -58,10 +58,17 @@ public static class BayerPatternService
     /// <summary>"main" for GRBG/GBRG (green at (0,0) and (1,1)), "anti" for RGGB/BGGR.</summary>
     public static string GreenDiagonal(string pattern) => pattern.ToUpperInvariant()[0] == 'G' ? "main" : "anti";
 
+    // How different red and blue must be, as a share of the frame's level, before the pixels can overrule
+    // the header. The two greens differ too, by a percent or so and at most a few (Gr/Gb), and darks have
+    // faint odd/even readout patterns: where red equals blue, either would look like a wrong pattern.
+    // Overruling a correct header is worse than missing a wrong one.
+    private const double MinDifference = 0.08;
+
     /// <summary>
-    /// Compares the medians of the four 2×2 sites over the central 80% of the frame. Clear when
-    /// one diagonal pair matches (difference at most a quarter of the other pair's) and the other
-    /// pair differs by more than 10 standard errors; otherwise unclear (a dark or colorless frame).
+    /// Compares the levels of the four 2×2 sites over the central 80% of the frame. Clear when one
+    /// diagonal pair matches (difference at most a quarter of the other pair's) and the other pair
+    /// differs by more than <see cref="MinDifference"/> (or, in a faint sky, by enough of its color)
+    /// and by more than 10 standard errors; otherwise unclear (a dark or colorless frame).
     /// </summary>
     public static PixelCheck CheckGreens(float[,] img)
     {
@@ -81,33 +88,44 @@ public static class BayerPatternService
             }
         int n = s[0].Count;
         if (n < 100) return new PixelCheck(null, 0, 0, 0, "too few pixels");
-        var med = new double[4];
-        double se = 0;
+        var site = new double[4];
+        double noise = 0;
         for (int i = 0; i < 4; i++)
         {
-            var arr = s[i].ToArray();
-            med[i] = Median(arr);
-            var dev = arr.Select(v => (float)Math.Abs(v - med[i])).ToArray();
-            double sigma = 1.4826 * Median(dev);
-            se = Math.Max(se, 1.2533 * sigma / Math.Sqrt(n));
+            (site[i], double sigma) = MiddleHalf(s[i].ToArray());
+            noise = Math.Max(noise, sigma);
         }
-        // The difference of two medians has about √2 times one median's standard error.
-        double seDiff = Math.Max(se * Math.Sqrt(2), 1e-12);
-        double dMain = Math.Abs(med[0] - med[3]), dAnti = Math.Abs(med[1] - med[2]);
+        // One level's standard error is about 1.1 σ/√n; the difference of two has √2 times that.
+        double seDiff = Math.Max(1.1 * noise / Math.Sqrt(n) * Math.Sqrt(2), 1e-12);
+        double dMain = Math.Abs(site[0] - site[3]), dAnti = Math.Abs(site[1] - site[2]);
         string detail = string.Create(CultureInfo.InvariantCulture,
-            $"site medians (0,0)={med[0]:G6} (0,1)={med[1]:G6} (1,0)={med[2]:G6} (1,1)={med[3]:G6}; " +
+            $"site levels (0,0)={site[0]:G6} (0,1)={site[1]:G6} (1,0)={site[2]:G6} (1,1)={site[3]:G6}; " +
             $"main-diagonal difference {dMain:G4}, other {dAnti:G4}, standard error {seDiff:G3}");
+        // A frame whose offset was removed has a level near zero: there the noise sets the scale.
+        double least = MinDifference * Math.Max(Math.Abs(site.Average()), 8 * noise);
+        // With a high offset, 8% of the level can be most of a dark sky's own light. That is at least as much as
+        // green differs from red and blue, and the two greens never differ by a third of that.
+        double color = Math.Abs(site[0] + site[3] - site[1] - site[2]) / 2;
+        if (color > 2 * noise) least = Math.Min(least, 0.3 * color);
+        least = Math.Max(least, 10 * seDiff);
         string? green = null;
-        if (dAnti > 10 * seDiff && dMain <= 0.25 * dAnti) green = "main";
-        else if (dMain > 10 * seDiff && dAnti <= 0.25 * dMain) green = "anti";
+        if (dAnti > least && dMain <= 0.25 * dAnti) green = "main";
+        else if (dMain > least && dAnti <= 0.25 * dMain) green = "anti";
         return new PixelCheck(green, dMain, dAnti, seDiff, detail);
     }
 
-    private static double Median(float[] a)
+    /// <summary>
+    /// The mean of the middle half of the values, and the noise their spread stands for. Stars, hot and
+    /// dead pixels fall outside it, as with a median. But a median is always a whole count, and a 12-bit
+    /// camera stored in 16 bits counts in steps of 16: several percent of a dark sky.
+    /// </summary>
+    private static (double Mean, double Noise) MiddleHalf(float[] a)
     {
         Array.Sort(a);
-        int m = a.Length / 2;
-        return a.Length % 2 == 1 ? a[m] : 0.5 * (a[m - 1] + a[m]);
+        int lo = a.Length / 4, hi = a.Length - 1 - lo;
+        double sum = 0;
+        for (int i = lo; i <= hi; i++) sum += a[i];
+        return (sum / (hi - lo + 1), (a[hi] - a[lo]) / 1.349);
     }
 
     /// <summary>

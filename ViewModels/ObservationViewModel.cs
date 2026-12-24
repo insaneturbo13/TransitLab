@@ -304,6 +304,8 @@ public partial class ObservationViewModel : ViewModelBase
             var pattern = decisions[toPrompt[0].Dir]?.Pattern ?? toPrompt[0].Detect.BayerPattern;
             var dirList = string.Join(", ", toPrompt.Select(t => t.Label));
             var cameraNote = string.IsNullOrEmpty(camera) ? $"Bayer pattern {pattern}" : $"{camera}, Bayer pattern {pattern}";
+            if (toPrompt[0].Label == "Lights" && lightsDecision is { Check.GreenDiagonal: null })
+                cameraNote += ", as the header says; the first frame has too little color to check it";
 
             proceed = await ShowConfirmFunc("One-Shot-Color Data Detected",
                 $"The {dirList} director{(toPrompt.Count == 1 ? "y appears" : "ies appear")} to contain " +
