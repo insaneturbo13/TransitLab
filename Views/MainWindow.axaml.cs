@@ -74,24 +74,32 @@ public partial class MainWindow : Window
             // Signing out, shutting down and an installer close the app as well, and a question would hold
             // them up. A Mac's Quit comes in the same way.
             bool mustClose = e.CloseReason == WindowCloseReason.OSShutdown || e.CloseReason == WindowCloseReason.ApplicationShutdown && !OperatingSystem.IsMacOS();
-            if (vm.IsExoticRunning && !_closeDuringRun && !mustClose)
+            if ((vm.Archive.IsRunning || vm.IsExoticRunning && !_closeDuringRun) && !mustClose)
             {
                 e.Cancel = true;
-                ConfirmCloseDuringRun();
+                if (!_closeDuringRun) ConfirmCloseDuringRun(vm);   // else the archive is cleaning up, and the window closes after that
                 return;
             }
             vm.SaveOnExit();
         };
     }
 
-    private bool _closeDuringRun;
+    private bool _closeDuringRun, _askingToClose;
 
-    private async void ConfirmCloseDuringRun()
+    private async void ConfirmCloseDuringRun(MainWindowViewModel vm)
     {
-        if (!await ShowConfirmAsync("EXOTIC Is Still Running",
-                "Closing TransitLab stops this run, and what it has worked out so far is lost.\n\n" +
-                "Choose Cancel to let it finish.")) return;
-        _closeDuringRun = true;
+        if (_askingToClose) return;
+        var (title, text) = (vm.IsExoticRunning, vm.Archive.IsRunning) switch
+        {
+            (true, true)  => ("EXOTIC and an Archive Are Still Running", "Closing TransitLab stops both. What EXOTIC has worked out so far is lost, and a folder that isn't archived completely stays as it was."),
+            (false, true) => ("An Archive Is Still Running", "Closing TransitLab stops the archive. A folder that isn't archived completely stays as it was."),
+            _             => ("EXOTIC Is Still Running", "Closing TransitLab stops this run, and what it has worked out so far is lost."),
+        };
+        _askingToClose = true;
+        try { _closeDuringRun = await ShowConfirmAsync(title, text + "\n\nChoose Cancel to let it finish."); }
+        finally { _askingToClose = false; }
+        if (!_closeDuringRun) return;
+        await vm.Archive.StopAsync();
         Close();
     }
 

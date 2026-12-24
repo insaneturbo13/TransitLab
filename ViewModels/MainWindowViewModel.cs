@@ -430,6 +430,7 @@ public partial class MainWindowViewModel : ViewModelBase
 
     partial void OnIsExoticRunningChanged(bool value)
     {
+        if (value) _runFolders = FormFolders();
         OnPropertyChanged(nameof(CanSaveAndRun));
         OnPropertyChanged(nameof(CanQuickLook));
     }
@@ -596,6 +597,8 @@ public partial class MainWindowViewModel : ViewModelBase
     // the user's Save Plots folder and the run's own, which ob.SaveDir holds for now
     private (string Own, string Run)? _saveDirs;
     private bool                      _runStarted;               // from the click on: it takes a moment until EXOTIC itself runs
+    // what EXOTIC works on; set when it starts, because the next night can be picked meanwhile
+    private string[]?                 _runFolders;
 
     private AppConfig _cfg;
     private string?   _detectedExoticVersion;
@@ -604,6 +607,7 @@ public partial class MainWindowViewModel : ViewModelBase
     public MainWindowViewModel()
     {
         _cfg = ConfigService.Load();
+        Archive.InUseFunc = FindFolderUser;
         Archive.Init(_cfg);
         Observation.EquipmentTarget    = EquipmentTarget;
         Observation.ConfigSaveCallback = SaveObservationLists;
@@ -1514,6 +1518,18 @@ public partial class MainWindowViewModel : ViewModelBase
 
     private bool IsRunActive => IsExoticRunning || _runStarted;
 
+    private string[] FormFolders() =>
+        [Observation.FitsDir, Observation.DarksDir, Observation.FlatsDir, Observation.BiasDir, Observation.SaveDir];
+
+    /// <summary>What is working with a folder, or with one in it or around it, by whatever path; null when
+    /// nothing is. The Archive tab leaves such a folder alone.</summary>
+    private string? FindFolderUser(string folder)
+    {
+        bool Uses(params string?[] dirs) => dirs.Where(d => !string.IsNullOrWhiteSpace(d)).Select(d => ArchiveService.FullPath(d!))
+            .Any(d => ArchiveService.SamePlace(folder, d, orIn: true) || ArchiveService.SamePlace(d, folder, orIn: true));
+        return IsRunActive && Uses(_runFolders ?? FormFolders()) ? "EXOTIC" : Uses(PlateSolveService.WorkingIn) ? "a plate solve" : null;
+    }
+
     /// <summary>True, and the user is told why, when something can't be done because EXOTIC is running.</summary>
     private async Task<bool> MustWaitForRunAsync(string why)
     {
@@ -1528,6 +1544,7 @@ public partial class MainWindowViewModel : ViewModelBase
     {
         if (IsRunActive) return;
         _runStarted = true;
+        _runFolders = null;
         try { await run(); }
         finally { PutBackAfterRun(); _runStarted = false; }
     }

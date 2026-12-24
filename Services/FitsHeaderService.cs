@@ -129,6 +129,5 @@ public static class FitsHeaderService
 
     /// <summary>True when the file lies in this folder itself, however the two paths are written.</summary>
     public static bool IsIn(string file, string folder) => !string.IsNullOrWhiteSpace(file) && !string.IsNullOrWhiteSpace(folder) &&
-        string.Equals(Path.GetDirectoryName(Path.GetFullPath(file)), Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)),
-                      StringComparison.OrdinalIgnoreCase);
+        ArchiveService.PathNames.Equals(Path.GetDirectoryName(Path.GetFullPath(file)), ArchiveService.FullPath(folder));
 }
