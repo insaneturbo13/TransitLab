@@ -5,13 +5,18 @@ using TransitLab.ViewModels;
 
 // This program also plays the programs TransitLab starts, so the tests need none of them installed. The run
 // tests give TransitLab this program in place of Python, so it is started as EXOTIC, and again as EXOTIC's
-// processes (the lines below).
+// processes (the lines below). A copy with a plan.txt beside it is StarFix or ASTAP, and with
+// TL_SOLVER_TEST_APP set it is the app that is closed while it solves: PlateSolveTests.PlayStandIn sees to
+// those two before anything in this file runs.
 if (args is ["-u", "-m", "exotic.exotic", _, var initsPath, ..]) { PlayExotic(initsPath); return; }
 if (args is ["real-python", var launcherPid]) { PlayRealPython(int.Parse(launcherPid)); return; }
 if (args is ["worker"]) { Thread.Sleep(60_000); return; }
 if (args is ["-c", var code]) { if (code.Contains("__version__")) Console.Write(Environment.GetEnvironmentVariable("TL_TEST_EXOTIC_VERSION")); return; }
 // ldtk's file list, as JSON
 if (args is [var pickler, var namesJson, var pickle] && pickler.EndsWith(".py")) { File.Copy(namesJson, pickle, true); return; }
+
+// A failed check ends the program with its message and exit code 1, not as a crash that Windows reports.
+AppDomain.CurrentDomain.UnhandledException += (_, e) => { Console.Error.WriteLine(e.ExceptionObject); Environment.Exit(1); };
 
 // No test touches the user's own settings and logs, nor ldtk's files: they are in a folder of this run's own,
 // unless the harness has already set TRANSITLAB_DATA_DIR for the settings.
@@ -1198,7 +1203,8 @@ finally
             C("SIMPLE", "T"), C("CTYPE1", "'RA---TAN'"), C("CTYPE2", "'DEC--TAN'"), C("CRVAL1", "61.5"), C("CRVAL2", "20.25"),
             C("CRPIX1", "32.5"), C("CRPIX2", "20.5"), C("CD1_1", "-7.2E-05"), C("CD1_2", "0.0"), C("CD2_1", "0.0"), C("CD2_2", "7.2E-05"),
             "END".PadRight(80)).PadRight(2880));
-        typeof(PlateSolveService).GetMethod("WriteWcsToFits", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [target, wcsHeader]);
+        object? Private(string method, params object?[] args) => typeof(PlateSolveService).GetMethod(method, BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, args);
+        Private("WriteWcsToFits", target, wcsHeader, Private("FileVersion", target));
         var hdr = FitsHeaderService.Read(target);
         Check(hdr.Get("CTYPE1") == "RA---TAN" && hdr.GetDouble("CRVAL1") == 61.5 && hdr.Get("OBJECT") == "fixture",
               "WCS written into the .fz image header (where TransitLab and EXOTIC read it)");
@@ -1620,3 +1626,4 @@ finally
     finally { try { Directory.Delete(root, true); } catch { } }
     Console.WriteLine("Archive checks passed.");
 }
+await PlateSolveTests.RunAsync();
